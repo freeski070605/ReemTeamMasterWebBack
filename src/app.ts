@@ -2,6 +2,7 @@ import express from 'express';
 import cors from 'cors';
 import path from 'path';
 import authRoutes from './routes/authRoutes'; // Import auth routes
+import robloxRoutes from './routes/robloxRoutes';
 import paymentRoutes from './routes/paymentRoutes'; // Import payment routes
 import webhookRoutes from './routes/webhookRoutes'; // Import webhook routes
 import walletRoutes from './routes/walletRoutes'; // Import wallet routes
@@ -40,6 +41,7 @@ app.get('/', (req, res) => {
 
 // Auth routes
 app.use('/api/auth', authRoutes);
+app.use('/api/roblox', robloxRoutes);
 app.use('/api/payment', paymentRoutes); // Use payment routes
 app.use('/api/webhook', webhookRoutes); // Use webhook routes
 app.use('/api/webhooks', webhookRoutes); // Square dashboard compatibility alias

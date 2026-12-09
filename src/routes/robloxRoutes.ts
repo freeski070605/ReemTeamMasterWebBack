@@ -141,7 +141,7 @@ router.post('/auth', async (req: Request, res: Response) => {
     // New Roblox players get a ReemTeam identity automatically. The .invalid
     // address is an internal placeholder and cannot receive email.
     user = new User({
-      username: `roblox_${robloxUserId}`,
+      username: `roblox_${robloxUserId}_${randomBytes(3).toString('hex')}`,
       email: `roblox_${robloxUserId}@accounts.reemteam.invalid`,
       robloxUserId,
       robloxUsername,

@@ -92,7 +92,8 @@ router.post('/auth', async (req: Request, res: Response) => {
 
   try {
     if (rawLinkCode) {
-      const linkCode = await RobloxLinkCode.findOne({
+      // Atomically consume the code so concurrent requests cannot reuse it.
+      const linkCode = await RobloxLinkCode.findOneAndDelete({
         codeHash: hashCode(rawLinkCode),
         expiresAt: { $gt: new Date() },
       });
@@ -112,7 +113,6 @@ router.post('/auth', async (req: Request, res: Response) => {
 
       const user = await User.findById(linkCode.userId);
       if (!user) {
-        await RobloxLinkCode.deleteOne({ _id: linkCode._id });
         return res.status(404).json({ message: 'ReemTeam account for this link code no longer exists.' });
       }
 
@@ -123,7 +123,6 @@ router.post('/auth', async (req: Request, res: Response) => {
       user.robloxUserId = robloxUserId;
       user.robloxUsername = robloxUsername;
       await user.save();
-      await RobloxLinkCode.deleteOne({ _id: linkCode._id });
       await ensureWalletForUser(user._id);
 
       return res.status(200).json(publicIdentity(user, false));

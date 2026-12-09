@@ -20,8 +20,21 @@ const userSchema = new Schema({
     type: String,
     // Keep legacy records savable if they predate credential-only auth.
     required: function() {
-      return this.isNew || !!(this as any).passwordHash;
+      return (this.isNew && !(this as any).robloxUserId) || !!(this as any).passwordHash;
     },
+  },
+  // Roblox identity is verified by the ReemTeam backend from trusted game-server requests.
+  robloxUserId: {
+    type: String,
+    default: null,
+    unique: true,
+    sparse: true,
+    index: true,
+  },
+  robloxUsername: {
+    type: String,
+    default: null,
+    maxlength: 64,
   },
   passwordResetTokenHash: {
     type: String,

@@ -26,10 +26,8 @@ const userSchema = new Schema({
   // Roblox identity is verified by the ReemTeam backend from trusted game-server requests.
   robloxUserId: {
     type: String,
-    default: null,
     unique: true,
     sparse: true,
-    index: true,
   },
   robloxUsername: {
     type: String,

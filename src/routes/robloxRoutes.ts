@@ -28,7 +28,7 @@ const getRobloxIdentity = (body: any) => {
     ? body.robloxUsername.trim().slice(0, 64)
     : '';
 
-  if (!/^\\d{1,20}$/.test(robloxUserId) || !robloxUsername) return null;
+  if (!/^\d{1,20}$/.test(robloxUserId) || !robloxUsername) return null;
   return { robloxUserId, robloxUsername };
 };
 

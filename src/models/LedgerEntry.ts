@@ -113,6 +113,21 @@ const ledgerEntrySchema = new Schema({
 ledgerEntrySchema.index({ userId: 1, occurredAt: -1 });
 ledgerEntrySchema.index({ currency: 1, occurredAt: -1 });
 
+// Provider deposit references must be globally unique, not merely per wallet.
+ledgerEntrySchema.index(
+  { referenceType: 1, referenceId: 1 },
+  {
+    name: 'unique_usd_deposit_reference',
+    unique: true,
+    partialFilterExpression: {
+      currency: 'USD',
+      eventType: 'USD_DEPOSIT',
+      referenceType: { $type: 'string' },
+      referenceId: { $type: 'string' },
+    },
+  }
+);
+
 export type ILedgerEntry = InferSchemaType<typeof ledgerEntrySchema>;
 export type LedgerEntryDocument = HydratedDocument<ILedgerEntry>;
 

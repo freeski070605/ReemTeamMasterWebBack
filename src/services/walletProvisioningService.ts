@@ -1,4 +1,4 @@
-import { Types } from 'mongoose';
+import { Types, ClientSession } from 'mongoose';
 import { RTC_DAILY_MINIMUM, RTC_STARTING_BALANCE } from '../config/economy';
 import User from '../models/User';
 import Wallet, { WalletDocument } from '../models/Wallet';
@@ -75,19 +75,19 @@ const normalizeWalletDocument = (wallet: WalletDocument, now: Date = new Date())
   return didUpdate;
 };
 
-export const ensureWalletForUser = async (userId: string | Types.ObjectId): Promise<WalletDocument> => {
+export const ensureWalletForUser = async (userId: string | Types.ObjectId, session?: ClientSession): Promise<WalletDocument> => {
   const userObjectId = toObjectId(userId);
   const now = new Date();
-  let wallet = await Wallet.findOne({ userId: userObjectId });
+  let wallet = await Wallet.findOne({ userId: userObjectId }).session(session ?? null);
 
   if (!wallet) {
     wallet = new Wallet(buildWalletDefaults(userObjectId, now));
-    await wallet.save();
+    await wallet.save({ session });
     return wallet;
   }
 
   if (normalizeWalletDocument(wallet, now)) {
-    await wallet.save();
+    await wallet.save({ session });
   }
 
   return wallet;

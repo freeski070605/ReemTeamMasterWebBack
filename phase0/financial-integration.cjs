@@ -5,7 +5,7 @@ const assert = require('node:assert/strict')
 const {randomBytes} = require('node:crypto')
 const mongoose = require('mongoose')
 const uri = process.env.MONGO_URI || process.env.MONGODB_URI || process.env.MONGO_URL
-const dbName = 'reemteam_v2_financial_test_' + randomBytes(8).toString('hex')
+const dbName = 'rt_v2_fin_test_' + randomBytes(8).toString('hex')
 async function main(){
  if(!uri) throw Error('Mongo URI missing')
  await mongoose.connect(uri,{dbName,autoIndex:false,autoCreate:false})

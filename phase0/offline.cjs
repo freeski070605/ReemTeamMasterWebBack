@@ -21,11 +21,16 @@ const redisClient={eval(script,{keys:[k],arguments:[expected,next]}){
 let wallet,ledger=[],failLedger=false,saved
 let fixtureRoundId=0
 Object.assign(modules,{
+ 'mongoose':{connection:{async transaction(fn){
+   const before={...wallet}, beforeSaved=saved, beforeLedger=[...ledger]
+   try{return await fn({})}catch(e){Object.assign(wallet,before);saved=beforeSaved;ledger=beforeLedger;throw e}
+ }}},
+ '../models/LedgerEntry':{findOne(query){return {session(){return ledger.find(e=>Object.keys(query).every(k=>e[k]===query[k]))}}}},
  'node:crypto':{randomUUID:()=> 'fixture-round-'+(++fixtureRoundId)},
  '../config/redis':{redisClient},
  '../config/economy':{resolveStakeAmountForMode:()=>1},
  './transactionService':{TransactionService:{createTransaction:()=>{}}},
- './walletProvisioningService':{ensureWalletForUser:()=>wallet},
+ './walletProvisioningService':{ensureWalletForUser:()=>{wallet.$session=()=>{};return wallet}},
  './ledgerService':{logLedgerEntry:e=>{if(failLedger)throw Error('interrupted');ledger.push(e)}}
 })
 function local(id){if(!(id in modules))throw Error('blocked import '+id);return modules[id]}

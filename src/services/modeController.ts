@@ -24,8 +24,10 @@ interface RoundSettlementData {
 }
 
 const getRoundReference = (gameState: IGameState): string => {
-  const ts = gameState.lastAction?.timestamp ?? 0;
-  return `${gameState.tableId}:${gameState.turn}:${gameState.currentDealerIndex}:${ts}`;
+  if (!gameState.roundId) {
+    throw new Error('Round identity missing; reconcile legacy round before financial processing.');
+  }
+  return `${gameState.tableId}:${gameState.roundId}`;
 };
 
 const getSettlementReference = (gameState: IGameState): string => {

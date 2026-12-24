@@ -1,0 +1,28 @@
+require('dotenv/config');require('ts-node/register');
+const assert=require('node:assert/strict'), mongoose=require('mongoose');
+const dbName='rt_v2_migration_test_'+require('crypto').randomBytes(8).toString('hex');
+const uri=process.env.MONGO_URI||process.env.MONGODB_URI||process.env.MONGO_URL;
+(async()=>{try{
+ if(!uri)throw Error('Missing URI');
+ await mongoose.connect(uri,{dbName,autoIndex:false,autoCreate:false});
+ assert.equal(mongoose.connection.name,dbName);
+ const L=require('../src/models/LedgerEntry').default,T=require('../src/models/Transaction').default;
+ await L.createCollection();await T.createCollection();
+ const userId=new mongoose.Types.ObjectId();
+ const deposit={userId,currency:'USD',eventType:'USD_DEPOSIT',direction:'credit',amount:10,referenceType:'square_payment',referenceId:'legacy'};
+ const round={userId,currency:'RTC',eventType:'RTC_ANTE',direction:'debit',amount:10,referenceType:'free_rtc_round_entry',referenceId:'legacy-round'};
+ const receipt={userId,currency:'USD',type:'Deposit',status:'Completed',amount:10,details:{paymentId:'legacy'}};
+ await L.collection.insertMany([{...deposit},{...deposit},{...round},{...round}]);await T.collection.insertMany([{...receipt},{...receipt}]);
+ await L.createIndexes();await T.createIndexes();
+ assert.equal(await L.countDocuments({integrityVersion:{$exists:false}}),4);assert.equal(await T.countDocuments({integrityVersion:{$exists:false}}),2);
+ console.log('PASS legacy duplicates preserved during index creation');
+ const d={...deposit,referenceId:'new'};const r={...round,referenceId:'new-round'};const t={...receipt,details:{paymentId:'new'}};
+ const reject=e=>e.code===11000;
+ assert.equal((await L.create(d)).integrityVersion,2);await assert.rejects(L.create(d),reject);
+ await assert.rejects(L.create({...d,currency:'RTC',eventType:'RTC_PURCHASE'}),reject);
+ console.log('PASS new Square reference uniqueness across currencies');
+ await L.create(r);await assert.rejects(L.create(r),reject);console.log('PASS new round operation uniqueness');
+ await T.updateOne({type:'Deposit',status:'Completed','details.paymentId':'new'},{$setOnInsert:t},{upsert:true});
+ assert.equal((await T.collection.findOne({'details.paymentId':'new'})).integrityVersion,2);
+ await assert.rejects(T.create(t),reject);console.log('PASS new receipt upsert and uniqueness');
+ }catch(e){console.error('Migration test failed:',e.name,e.code||'');process.exitCode=1;}finally{try{if(mongoose.connection.readyState===1&&mongoose.connection.name===dbName){await mongoose.connection.dropDatabase();console.log('Disposable database removed:',dbName);}}finally{await mongoose.disconnect();}}})();

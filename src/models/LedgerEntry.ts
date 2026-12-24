@@ -26,6 +26,7 @@ export type LedgerEventType =
   | 'SYSTEM_BURN';
 
 const ledgerEntrySchema = new Schema({
+  integrityVersion: { type: Number, default: 2, immutable: true },
   userId: {
     type: Schema.Types.ObjectId,
     ref: 'User',
@@ -117,9 +118,10 @@ ledgerEntrySchema.index({ currency: 1, occurredAt: -1 });
 ledgerEntrySchema.index(
   { referenceType: 1, referenceId: 1 },
   {
-    name: 'unique_usd_deposit_reference',
+    name: 'unique_usd_deposit_reference_v2',
     unique: true,
     partialFilterExpression: {
+      integrityVersion: 2,
       currency: 'USD',
       eventType: 'USD_DEPOSIT',
       referenceType: { $type: 'string' },
@@ -129,12 +131,12 @@ ledgerEntrySchema.index(
 );
 
 ledgerEntrySchema.index({referenceType:1,referenceId:1}, {
-  name:'unique_rtc_square_payment', unique:true,
-  partialFilterExpression:{currency:'RTC',eventType:'RTC_PURCHASE',referenceType:'square_payment',referenceId:{$type:'string'}}
+  name:'unique_rtc_square_payment_v2', unique:true,
+  partialFilterExpression:{integrityVersion:2,currency:'RTC',eventType:'RTC_PURCHASE',referenceType:'square_payment',referenceId:{$type:'string'}}
 });
 
-ledgerEntrySchema.index({ referenceId: 1 }, { name: 'unique_square_receipt', unique: true, partialFilterExpression: { referenceType: 'square_payment', referenceId: { $type: 'string' }, eventType: { $in: ['USD_DEPOSIT','RTC_PURCHASE'] } } });
-ledgerEntrySchema.index({ userId: 1, eventType: 1, referenceType: 1, referenceId: 1 }, { name: 'unique_round_wallet_operation', unique: true, partialFilterExpression: { referenceType: { $in: ['table_round','free_rtc_round_entry','free_rtc_penalty','free_rtc_round_result','rtc_mode_entry','rtc_tournament_round'] }, referenceId: { $type: 'string' } } });
+ledgerEntrySchema.index({ referenceId: 1 }, { name: 'unique_square_receipt_v2', unique: true, partialFilterExpression: { integrityVersion: 2, referenceType: 'square_payment', referenceId: { $type: 'string' }, eventType: { $in: ['USD_DEPOSIT','RTC_PURCHASE'] } } });
+ledgerEntrySchema.index({ userId: 1, eventType: 1, referenceType: 1, referenceId: 1 }, { name: 'unique_round_wallet_operation_v2', unique: true, partialFilterExpression: { integrityVersion: 2, referenceType: { $in: ['table_round','free_rtc_round_entry','free_rtc_penalty','free_rtc_round_result','rtc_mode_entry','rtc_tournament_round'] }, referenceId: { $type: 'string' } } });
 
 export type ILedgerEntry = InferSchemaType<typeof ledgerEntrySchema>;
 export type LedgerEntryDocument = HydratedDocument<ILedgerEntry>;

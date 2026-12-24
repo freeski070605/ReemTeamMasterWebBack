@@ -1,6 +1,7 @@
 import { Schema, model, Types } from 'mongoose';
 
 export interface ITransaction {
+  integrityVersion?: number;
   userId: Types.ObjectId;
   type: 'Deposit' | 'Withdrawal' | 'Win' | 'Loss' | 'RtcPurchase' | 'RtcRefill' | 'RtcAnte' | 'RtcWin' | 'RtcEntry';
   amount: number;
@@ -18,6 +19,7 @@ export interface ITransaction {
 }
 
 const transactionSchema = new Schema<ITransaction>({
+  integrityVersion: { type: Number, default: 2, immutable: true },
   userId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
   type: { type: String, enum: ['Deposit', 'Withdrawal', 'Win', 'Loss', 'RtcPurchase', 'RtcRefill', 'RtcAnte', 'RtcWin', 'RtcEntry'], required: true },
   amount: { type: Number, required: true },
@@ -29,6 +31,6 @@ const transactionSchema = new Schema<ITransaction>({
   timestamps: true,
 });
 
-transactionSchema.index({ 'details.paymentId': 1 }, { unique: true, partialFilterExpression: { type: 'Deposit', status: 'Completed', 'details.paymentId': { $type: 'string' } } });
+transactionSchema.index({ 'details.paymentId': 1 }, { name: 'unique_completed_deposit_v2', unique: true, partialFilterExpression: { integrityVersion: 2, type: 'Deposit', status: 'Completed', 'details.paymentId': { $type: 'string' } } });
 
 export default model<ITransaction>('Transaction', transactionSchema);

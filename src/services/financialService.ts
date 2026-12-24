@@ -32,11 +32,12 @@ export class FinancialService {
   static async deposit(
     userId: string,
     amount: number,
-    reference: FinancialReference = {}
+    reference: FinancialReference = {},
+    outerSession?: mongoose.ClientSession
   ): Promise<WalletDocument> {
     assertPositiveAmount(amount);
 
-    return mongoose.connection.transaction(async (session) => {
+    const execute = async (session: mongoose.ClientSession) => {
       const wallet = await getWalletByUserId(userId, session);
       if (reference.referenceType && reference.referenceId) {
         const existing = await LedgerEntry.findOne({
@@ -70,7 +71,8 @@ export class FinancialService {
       }, session);
   
       return wallet;
-    });
+    };
+    return outerSession ? execute(outerSession) : mongoose.connection.transaction(execute);
   }
 
   static async withdraw(
@@ -112,11 +114,12 @@ export class FinancialService {
     userId: string,
     entryFee: number,
     contestId: string,
-    metadata: Record<string, unknown> = {}
+    metadata: Record<string, unknown> = {},
+    outerSession?: mongoose.ClientSession
   ): Promise<WalletDocument> {
     assertPositiveAmount(entryFee, 'entryFee');
 
-    return mongoose.connection.transaction(async (session) => {
+    const execute = async (session: mongoose.ClientSession) => {
       const wallet = await getWalletByUserId(userId, session);
       const prior = await LedgerEntry.findOne({userId, currency:'USD', eventType:'USD_CONTEST_ENTRY', referenceType:'contest', referenceId:contestId, status:'completed'}).session(session);
       if (prior) {
@@ -145,18 +148,20 @@ export class FinancialService {
       }, session);
   
       return wallet;
-    });
+    };
+    return outerSession ? execute(outerSession) : mongoose.connection.transaction(execute);
   }
 
   static async refundContestEntry(
     userId: string,
     amount: number,
     contestId: string,
-    metadata: Record<string, unknown> = {}
+    metadata: Record<string, unknown> = {},
+    outerSession?: mongoose.ClientSession
   ): Promise<WalletDocument> {
     assertPositiveAmount(amount);
 
-    return mongoose.connection.transaction(async (session) => {
+    const execute = async (session: mongoose.ClientSession) => {
       const wallet = await getWalletByUserId(userId, session);
       const prior = await LedgerEntry.findOne({userId, currency:'USD', eventType:'USD_CONTEST_REFUND', referenceType:'contest', referenceId:contestId, status:'completed'}).session(session);
       if (prior) {
@@ -181,18 +186,20 @@ export class FinancialService {
       }, session);
   
       return wallet;
-    });
+    };
+    return outerSession ? execute(outerSession) : mongoose.connection.transaction(execute);
   }
 
   static async payoutCredit(
     userId: string,
     amount: number,
     contestId: string,
-    metadata: Record<string, unknown> = {}
+    metadata: Record<string, unknown> = {},
+    outerSession?: mongoose.ClientSession
   ): Promise<WalletDocument> {
     assertPositiveAmount(amount);
 
-    return mongoose.connection.transaction(async (session) => {
+    const execute = async (session: mongoose.ClientSession) => {
       const wallet = await getWalletByUserId(userId, session);
       const prior = await LedgerEntry.findOne({userId, currency:'USD', eventType:'USD_PAYOUT_CREDIT', referenceType:'contest', referenceId:contestId, status:'completed'}).session(session);
       if (prior) {
@@ -217,7 +224,8 @@ export class FinancialService {
       }, session);
   
       return wallet;
-    });
+    };
+    return outerSession ? execute(outerSession) : mongoose.connection.transaction(execute);
   }
 
   static async privateTableEntry(
@@ -351,7 +359,7 @@ export class FinancialService {
     entryFee: number;
     platformFee: number;
     playerCount: number;
-  }) {
+  }, session?: mongoose.ClientSession) {
     assertPositiveAmount(params.prizePool, 'prizePool');
 
     await logLedgerEntry({
@@ -367,6 +375,6 @@ export class FinancialService {
         platformFee: params.platformFee,
         playerCount: params.playerCount,
       },
-    });
+    }, session);
   }
 }

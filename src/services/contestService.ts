@@ -74,12 +74,12 @@ const normalizeAdminMutableContestStatus = (
   return status as AdminMutableContestStatus;
 };
 
-const findContest = async (contestIdOrDbId: string): Promise<ContestDocument | null> => {
-  const byContestId = await Contest.findOne({ contestId: contestIdOrDbId });
+const findContest = async (contestIdOrDbId: string, session?: mongoose.ClientSession): Promise<ContestDocument | null> => {
+  const byContestId = await Contest.findOne({ contestId: contestIdOrDbId }).session(session ?? null);
   if (byContestId) return byContestId;
 
   if (mongoose.Types.ObjectId.isValid(contestIdOrDbId)) {
-    return Contest.findById(contestIdOrDbId);
+    return Contest.findById(contestIdOrDbId).session(session ?? null);
   }
 
   return null;
@@ -87,19 +87,19 @@ const findContest = async (contestIdOrDbId: string): Promise<ContestDocument | n
 
 const findTicketForUser = async (
   ticketIdOrDbId: string,
-  userId: string
+  userId: string, session?: mongoose.ClientSession
 ): Promise<TournamentTicketDocument | null> => {
   let ticket: TournamentTicketDocument | null = null;
 
   if (mongoose.Types.ObjectId.isValid(ticketIdOrDbId)) {
-    ticket = await TournamentTicket.findById(ticketIdOrDbId);
+    ticket = await TournamentTicket.findById(ticketIdOrDbId).session(session ?? null);
   }
 
   if (!ticket) {
     ticket = await TournamentTicket.findOne({
       _id: ticketIdOrDbId,
       userId: new mongoose.Types.ObjectId(userId),
-    });
+    }).session(session ?? null);
   }
 
   if (!ticket) {
@@ -286,7 +286,8 @@ export class ContestService {
       status?: AdminMutableContestStatus;
     }
   ) {
-    const contest = await findContest(contestId);
+    return mongoose.connection.transaction(async (session) => {
+    const contest = await findContest(contestId, session);
     if (!contest) {
       throw new Error('Contest not found.');
     }
@@ -332,12 +333,14 @@ export class ContestService {
     contest.startedAt = undefined;
     contest.endedAt = undefined;
 
-    await contest.save();
+    await contest.save({ session });
     return contest;
+    });
   }
 
   static async deleteContest(contestId: string) {
-    const contest = await findContest(contestId);
+    return mongoose.connection.transaction(async (session) => {
+    const contest = await findContest(contestId, session);
     if (!contest) {
       throw new Error('Contest not found.');
     }
@@ -350,17 +353,19 @@ export class ContestService {
 
     await Table.updateMany(
       { activeContestId: contest.contestId },
-      { $unset: { activeContestId: 1 } }
+      { $unset: { activeContestId: 1 } }, { session }
     );
-    await contest.deleteOne();
+    await contest.deleteOne({ session });
 
     return {
       contestId: contest.contestId,
     };
+    });
   }
 
   static async refundContestEntries(contestId: string, options: RefundContestEntriesOptions = {}) {
-    const contest = await findContest(contestId);
+    return mongoose.connection.transaction(async (session) => {
+    const contest = await findContest(contestId, session);
     if (!contest) {
       throw new Error('Contest not found.');
     }
@@ -368,24 +373,25 @@ export class ContestService {
       throw new Error('Completed contests cannot be refunded automatically.');
     }
 
-    const [entryLogs, refundLogs, redeemedTickets] = await Promise.all([
+    const entryLogs = await
       LedgerEntry.find({
         eventType: 'USD_CONTEST_ENTRY',
         referenceType: 'contest',
         referenceId: contest.contestId,
         status: 'completed',
-      }).sort({ occurredAt: 1, createdAt: 1 }),
+      }).sort({ occurredAt: 1, createdAt: 1 }).session(session);
+    const refundLogs = await
       LedgerEntry.find({
         eventType: 'USD_CONTEST_REFUND',
         referenceType: 'contest',
         referenceId: contest.contestId,
         status: 'completed',
-      }),
+      }).session(session);
+    const redeemedTickets = await
       TournamentTicket.find({
         used: true,
         'metadata.redeemedContestId': contest.contestId,
-      }),
-    ]);
+      }).session(session);
 
     const paidEntriesByUser = new Map<string, any>();
     for (const entry of entryLogs) {
@@ -417,7 +423,7 @@ export class ContestService {
         adminUserId: options.refundedBy,
         reason: options.reason || 'Admin tournament cancellation',
         originalLedgerEntryId: entry._id.toString(),
-      });
+      }, session);
 
       const transaction = new Transaction({
         userId: new mongoose.Types.ObjectId(userId),
@@ -433,7 +439,7 @@ export class ContestService {
           originalLedgerEntryId: entry._id.toString(),
         },
       });
-      await transaction.save();
+      await transaction.save({ session });
 
       refundedUsers.push({ userId, amount });
       refundedAmount = roundCurrency(refundedAmount + amount);
@@ -458,7 +464,7 @@ export class ContestService {
       ticket.used = false;
       ticket.usedAt = undefined;
       ticket.metadata = nextMetadata;
-      await ticket.save();
+      await ticket.save({ session });
 
       await logLedgerEntry({
         userId: ticket.userId,
@@ -474,7 +480,7 @@ export class ContestService {
           action: 'restore_after_cancel',
           adminUserId: options.refundedBy,
         },
-      });
+      }, session);
 
       restoredTickets.push({
         ticketId: ticket._id.toString(),
@@ -484,7 +490,7 @@ export class ContestService {
 
     await Table.updateMany(
       { activeContestId: contest.contestId },
-      { $unset: { activeContestId: 1 } }
+      { $unset: { activeContestId: 1 } }, { session }
     );
 
     const endedAt = new Date();
@@ -492,14 +498,14 @@ export class ContestService {
     let persistedContest: ContestDocument | null = contest;
 
     if (options.deleteAfterRefund) {
-      await contest.deleteOne();
+      await contest.deleteOne({ session });
       deleted = true;
       persistedContest = null;
     } else {
       contest.participants = [];
       contest.status = 'cancelled';
       contest.endedAt = endedAt;
-      await contest.save();
+      await contest.save({ session });
       persistedContest = contest;
     }
 
@@ -515,10 +521,12 @@ export class ContestService {
       refundedUsers,
       restoredTickets,
     };
+    });
   }
 
   static async joinContestWithUsd(contestId: string, userId: string) {
-    const contest = await findContest(contestId);
+    return mongoose.connection.transaction(async (session) => {
+    const contest = await findContest(contestId, session);
     if (!contest) {
       throw new Error('Contest not found.');
     }
@@ -540,7 +548,7 @@ export class ContestService {
 
     await FinancialService.contestEntry(userId, contest.entryFee, contest.contestId, {
       joinMethod: 'usd',
-    });
+    }, session);
 
     contest.participants.push(new mongoose.Types.ObjectId(userId));
     if (contest.participants.length >= contest.playerCount && contest.status === 'open') {
@@ -551,11 +559,12 @@ export class ContestService {
         entryFee: contest.entryFee,
         platformFee: contest.platformFee,
         playerCount: contest.playerCount,
-      });
+      }, session);
     }
 
-    await contest.save();
+    await contest.save({ session });
     return { contest, alreadyJoined: false };
+    });
   }
 
   static async redeemTicketAndJoinContest(params: {
@@ -563,7 +572,8 @@ export class ContestService {
     userId: string;
     ticketId: string;
   }) {
-    const contest = await findContest(params.contestId);
+    return mongoose.connection.transaction(async (session) => {
+    const contest = await findContest(params.contestId, session);
     if (!contest) {
       throw new Error('Contest not found.');
     }
@@ -577,7 +587,7 @@ export class ContestService {
       throw new Error('Contest is full.');
     }
 
-    const ticket = await findTicketForUser(params.ticketId, params.userId);
+    const ticket = await findTicketForUser(params.ticketId, params.userId, session);
     if (!ticket) {
       throw new Error('Ticket not found for user.');
     }
@@ -592,6 +602,7 @@ export class ContestService {
     }
 
     const alreadyJoined = contest.participants.some((participant) => participant.toString() === params.userId);
+    if (alreadyJoined) throw new Error("Participant already registered.");
     if (!alreadyJoined) {
       contest.participants.push(new mongoose.Types.ObjectId(params.userId));
     }
@@ -612,11 +623,11 @@ export class ContestService {
         entryFee: contest.entryFee,
         platformFee: contest.platformFee,
         playerCount: contest.playerCount,
-      });
+      }, session);
     }
 
-    await contest.save();
-    await ticket.save();
+    await contest.save({ session });
+    await ticket.save({ session });
 
     await logLedgerEntry({
       userId: params.userId,
@@ -630,13 +641,15 @@ export class ContestService {
       metadata: {
         ticketId: ticket._id.toString(),
       },
-    });
+    }, session);
 
     return { contest, ticket };
+    });
   }
 
   static async startContest(contestId: string) {
-    const contest = await findContest(contestId);
+    return mongoose.connection.transaction(async (session) => {
+    const contest = await findContest(contestId, session);
     if (!contest) {
       throw new Error('Contest not found.');
     }
@@ -655,24 +668,26 @@ export class ContestService {
         entryFee: contest.entryFee,
         platformFee: contest.platformFee,
         playerCount: contest.playerCount,
-      });
+      }, session);
     }
 
     contest.status = 'in-progress';
     contest.startedAt = new Date();
-    await contest.save();
+    await contest.save({ session });
     return contest;
+    });
   }
 
   static async completeContest(params: {
     contestId: string;
     placements: ContestPlacementInput[];
   }) {
-    const contest = await findContest(params.contestId);
+    return mongoose.connection.transaction(async (session) => {
+    const contest = await findContest(params.contestId, session);
     if (!contest) {
       throw new Error('Contest not found.');
     }
-    if (contest.status !== 'in-progress' && contest.status !== 'locked') {
+    if (contest.status !== 'in-progress' && contest.status !== 'locked' && contest.status !== 'completed') {
       throw new Error(`Contest cannot be completed from status "${contest.status}".`);
     }
 
@@ -685,27 +700,33 @@ export class ContestService {
       .filter((placement) => participantIds.has(placement.userId))
       .sort((a, b) => a.rank - b.rank);
 
-    if (placements.length === 0) {
+    if (placements.length !== participantIds.size || new Set(placements.map(p => p.userId)).size !== participantIds.size || placements.some((p,i) => p.rank !== i+1)) {
       throw new Error('No valid placements were provided for contest completion.');
     }
 
     const payoutMap = computePayoutMap(contest, placements);
+    if (contest.status === "completed") {
+      const previous = await LedgerEntry.find({eventType:"USD_PAYOUT_CREDIT", referenceType:"contest", referenceId:contest.contestId}).session(session);
+      if (JSON.stringify(Object.entries(payoutMap).sort()) !== JSON.stringify(previous.map(p=>[String(p.userId),p.amount]).sort())) throw new Error("Completed contest payout conflict.");
+      return {contest,payoutMap,placements};
+    }
     const payoutEntries = Object.entries(payoutMap).filter(([, amount]) => amount > 0);
     for (const [userId, amount] of payoutEntries) {
       await FinancialService.payoutCredit(userId, amount, contest.contestId, {
         placements,
-      });
+      }, session);
     }
 
     contest.status = 'completed';
     contest.endedAt = new Date();
-    await contest.save();
+    await contest.save({ session });
 
     return {
       contest,
       payoutMap,
       placements,
     };
+    });
   }
 
   static async getUserTickets(userId: string, options?: { includeUsed?: boolean }) {

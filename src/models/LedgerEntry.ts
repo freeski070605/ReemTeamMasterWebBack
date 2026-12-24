@@ -128,6 +128,11 @@ ledgerEntrySchema.index(
   }
 );
 
+ledgerEntrySchema.index({referenceType:1,referenceId:1}, {
+  name:'unique_rtc_square_payment', unique:true,
+  partialFilterExpression:{currency:'RTC',eventType:'RTC_PURCHASE',referenceType:'square_payment',referenceId:{$type:'string'}}
+});
+
 export type ILedgerEntry = InferSchemaType<typeof ledgerEntrySchema>;
 export type LedgerEntryDocument = HydratedDocument<ILedgerEntry>;
 

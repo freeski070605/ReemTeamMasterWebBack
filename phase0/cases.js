@@ -101,6 +101,11 @@ await check('R04 stale snapshot cannot erase newer state',async()=>{
 await check('R04 stable round reference through draw',async()=>{
  ok(m.getRoundReference(state)===m.getRoundReference(await g.playerDrawCard(state,'d')),'reference changed')
 })
+await check('R04 new rounds receive distinct identities',async()=>{
+ const a=await g.initializeGame({_id:'fixture'},seats,{dealerIndex:2})
+ const b=await g.initializeGame({_id:'fixture'},seats,{dealerIndex:2})
+ ok(a.roundId&&b.roundId&&a.roundId!==b.roundId)
+})
 await check('R04 distinct opening rounds have distinct settlement references',()=>{
  ok(m.getSettlementReference({...end,roundId:'one'})!==m.getSettlementReference({...end,roundId:'two'}),'same reference')
 })

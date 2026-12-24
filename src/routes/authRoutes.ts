@@ -126,6 +126,9 @@ const getRefreshSessions = (user: UserDocument): RefreshSessionRecord[] => {
 
 const setRefreshSessions = (user: UserDocument, sessions: RefreshSessionRecord[]) => {
   (user as any).refreshSessions = sessions;
+  if (typeof (user as any).markModified === 'function') {
+    (user as any).markModified('refreshSessions');
+  }
 };
 
 const pruneRefreshSessions = (sessions: RefreshSessionRecord[]) => {
@@ -235,6 +238,7 @@ const attachRefreshSession = async (
   setRefreshSessions(user, nextSessions);
   await user.save();
   res.cookie(REFRESH_COOKIE_NAME, refreshSession.token, getRefreshCookieOptions(persistent));
+  return refreshSession.session.tokenHash;
 };
 
 const removeRefreshSession = async (token: string | null) => {
@@ -260,8 +264,8 @@ const issueAuthSession = async (
   options?: { message?: string; rememberDevice?: boolean }
 ) => {
   const rememberDevice = options?.rememberDevice ?? true;
-  const token = generateToken(buildTokenPayload(user));
-  await attachRefreshSession(req, res, user, rememberDevice);
+  const sid = await attachRefreshSession(req, res, user, rememberDevice);
+  const token = generateToken({ ...buildTokenPayload(user), sid });
 
   return res.json({
     ...buildAuthResponse(user, token),
@@ -385,7 +389,7 @@ router.post('/refresh', async (req: Request, res: Response) => {
       getRefreshCookieOptions(rotatedSession.session.persistent)
     );
 
-    const token = generateToken(buildTokenPayload(user));
+    const token = generateToken({ ...buildTokenPayload(user), sid: rotatedSession.session.tokenHash });
     return res.json({
       ...buildAuthResponse(user, token),
       message: 'Session refreshed',
@@ -484,6 +488,7 @@ router.post('/reset-password', async (req: Request, res: Response) => {
 
     const salt = await bcrypt.genSalt(10);
     user.passwordHash = await bcrypt.hash(password, salt);
+    setRefreshSessions(user, []);
     user.passwordResetTokenHash = null;
     user.passwordResetExpiresAt = null;
     await user.save();

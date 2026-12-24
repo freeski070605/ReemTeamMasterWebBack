@@ -3,7 +3,7 @@ import http from 'http';
 import { Server as SocketIOServer } from 'socket.io';
 import connectDB from './config/db';
 import { connectRedis } from './config/redis';
-import setupSocketHandlers from './sockets'; // Import the socket handlers
+import setupSocketHandlers, { resumeGames } from './sockets'; // Import the socket handlers
 import dotenv from 'dotenv';
 import { socketCorsOptions } from './config/cors';
 import { backfillWalletsForExistingUsers } from './services/walletProvisioningService';
@@ -31,6 +31,7 @@ const startServer = async () => {
 
     // Connect to Redis
     await connectRedis();
+    await resumeGames(io);
 
     // Start the Express server
     httpServer.listen(PORT, () => {

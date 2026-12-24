@@ -1,3 +1,5 @@
+import { observeAI } from '../game/views';
+import { randomUUID } from 'crypto';
 import { Server, Socket } from "socket.io";
 import { initializeGame, loadGameState, saveGameState, playerDrawCard, playerDiscardCard, playerSpreadCards, playerHitSpread, playerDrop, playerDeclare41, findFirstMandatorySpread, nextTurn, IGameState, toEngineRoundResult, DEFAULT_TURN_DURATION_MS, calculateHandValue, reorderPlayerHand } from "../game/gameEngine";
 import { getAIPlayerAction } from "../game/aiPlayer"; // Import AI logic
@@ -19,14 +21,15 @@ import { resolveUserRole, roleAtLeast } from "../constants/roles";
 import { getAiAvatarUrl, getPromoAiProfile } from "../constants/promoAi";
 import { isVipActive } from "../utils/vip";
 
-// Define a type for our socket with custom properties
-interface CustomSocket extends Socket {
-  userId?: string; // Or the actual user ID type from your User schema
-  username?: string;
-  tableId?: string; // The table the player is currently in
-  spectatorTableId?: string;
-  isSpectator?: boolean;
-}
+import { authenticate, guard, publish, sendView, PlayerSocket as CustomSocket } from './access';
+
+// A worker whose lease expired must never delete its successor's lock.
+const release = async (key: string, owner: string) => {
+  await redisClient.eval(`
+    if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
+    return 0
+  `, { keys: [key], arguments: [owner] });
+};
 
 const ROUND_READY_DURATION_MS = 25000;
 const PROMO_ROUND_READY_DURATION_MS = 20000;
@@ -266,7 +269,7 @@ const emitWalletBalanceUpdates = async (io: Server, tableId: string, gameState: 
     );
 
     for (const update of balances) {
-      io.to(tableId).emit("walletBalanceUpdate", update);
+      await publish(io, tableId, "walletBalanceUpdate", update);
     }
   } catch (error) {
     console.error("Failed to emit wallet balance updates:", error);
@@ -288,19 +291,20 @@ const settleRoundAndBroadcast = async (
   tableId: string,
   gameState: IGameState
 ): Promise<IGameState> => {
+  await saveGameState(gameState); // Win the terminal revision before invoking settlement.
   clearTurnExpiryTimer(tableId);
   const settledState = await ModeController.settleRound(gameState);
   await saveGameState(settledState);
-  io.to(tableId).emit("gameStateUpdate", settledState);
+  await publish(io, tableId, "gameStateUpdate", settledState);
   const roundResult = toEngineRoundResult(settledState);
   if (roundResult) {
-    io.to(tableId).emit("roundResult", roundResult);
+    await publish(io, tableId, "roundResult", roundResult);
   }
 
   if (settledState.roundSettlementStatus !== 'settled') {
     if (settledState.roundSettlementStatus === 'failed') {
-      io.to(tableId).emit("gameError", {
-        message: settledState.roundSettlementError ?? "Round settlement failed.",
+      await publish(io, tableId, "gameError", {
+        message: "Round settlement failed.",
       });
     }
     return settledState;
@@ -326,7 +330,7 @@ const settleRoundAndBroadcast = async (
     }
     await table.save();
     await redisClient.del(`table:${tableId}:players:leaving`);
-    io.to(tableId).emit("tableUpdate", {
+    await publish(io, tableId, "tableUpdate", {
       message: "Competition match complete. Table is now waiting for a new session.",
       table,
       gameState: settledState,
@@ -492,7 +496,7 @@ const ensurePromoGameState = async (
   if (gameState.status === "round-end") {
     gameState = await settleRoundAndBroadcast(io, tableId, gameState);
   } else {
-    io.to(tableId).emit("tableUpdate", {
+    await publish(io, tableId, "tableUpdate", {
       message: "Promo table live.",
       table,
       gameState,
@@ -617,7 +621,8 @@ const runTurnLoop = (io: Server, tableId: string, gameState: IGameState) => {
     clearTurnExpiryTimer(tableId);
     void (async () => {
       const autoDeclareLockKey = `lock:auto-declare41:${tableId}:${expectedTurn}:${expectedPlayer?.userId ?? "unknown"}`;
-      const lockAcquired = await redisClient.set(autoDeclareLockKey, "locked", {
+      const owner = randomUUID();
+      const lockAcquired = await redisClient.set(autoDeclareLockKey, owner, {
         NX: true,
         EX: 5,
       });
@@ -650,7 +655,7 @@ const runTurnLoop = (io: Server, tableId: string, gameState: IGameState) => {
       } catch (error) {
         console.error("Error while auto-resolving 41:", error);
       } finally {
-        await redisClient.del(autoDeclareLockKey);
+        await release(autoDeclareLockKey, owner);
       }
     })();
     return;
@@ -671,7 +676,8 @@ const handleTurnExpiration = async (
   expectedPlayerId: string
 ) => {
   const lockKey = `lock:turn-expiration:${tableId}`;
-  const lockAcquired = await redisClient.set(lockKey, "locked", {
+  const owner = randomUUID();
+  const lockAcquired = await redisClient.set(lockKey, owner, {
     NX: true,
     EX: 5,
   });
@@ -694,7 +700,7 @@ const handleTurnExpiration = async (
     }
 
     // Guard against stale timers firing after turn already moved.
-    if (gameState.turn !== expectedTurn || currentPlayer.userId !== expectedPlayerId) {
+    if (resolveTurnExpiresAt(gameState) > Date.now() || gameState.turn !== expectedTurn || currentPlayer.userId !== expectedPlayerId) {
       scheduleTurnExpiryTimer(io, tableId, gameState);
       return;
     }
@@ -717,14 +723,14 @@ const handleTurnExpiration = async (
       };
 
       await saveGameState(skippedTurnState);
-      io.to(tableId).emit("turnExpired", {
+      await publish(io, tableId, "turnExpired", {
         type: "skip",
         userId: currentPlayer.userId,
         username: currentPlayer.username,
         turn: expectedTurn,
         message: `${currentPlayer.username} ran out of time and was skipped.`,
       });
-      io.to(tableId).emit("gameStateUpdate", skippedTurnState);
+      await publish(io, tableId, "gameStateUpdate", skippedTurnState);
       runTurnLoop(io, tableId, skippedTurnState);
       return;
     }
@@ -737,7 +743,7 @@ const handleTurnExpiration = async (
       workingState = await playerSpreadCards(workingState, actingPlayer.userId, mandatorySpread);
 
       if (workingState.status === "round-end") {
-        io.to(tableId).emit("turnExpired", {
+        await publish(io, tableId, "turnExpired", {
           type: "auto-spread",
           userId: currentPlayer.userId,
           username: currentPlayer.username,
@@ -749,7 +755,7 @@ const handleTurnExpiration = async (
       }
 
       await saveGameState(workingState);
-      io.to(tableId).emit("gameStateUpdate", workingState);
+      await publish(io, tableId, "gameStateUpdate", workingState);
 
       actingPlayer = workingState.players[workingState.currentPlayerIndex];
       if (!actingPlayer || actingPlayer.userId !== currentPlayer.userId) {
@@ -780,14 +786,14 @@ const handleTurnExpiration = async (
         },
       };
       await saveGameState(skippedTurnState);
-      io.to(tableId).emit("turnExpired", {
+      await publish(io, tableId, "turnExpired", {
         type: "skip",
         userId: actingPlayer.userId,
         username: actingPlayer.username,
         turn: expectedTurn,
         message: `${actingPlayer.username} had no legal auto-discard and was skipped.`,
       });
-      io.to(tableId).emit("gameStateUpdate", skippedTurnState);
+      await publish(io, tableId, "gameStateUpdate", skippedTurnState);
       runTurnLoop(io, tableId, skippedTurnState);
       return;
     }
@@ -796,7 +802,7 @@ const handleTurnExpiration = async (
     const discardedState = await playerDiscardCard(workingState, actingPlayer.userId, randomCard);
 
     if (discardedState.status === "round-end") {
-      io.to(tableId).emit("turnExpired", {
+      await publish(io, tableId, "turnExpired", {
         type: "auto-discard",
         userId: actingPlayer.userId,
         username: actingPlayer.username,
@@ -808,8 +814,7 @@ const handleTurnExpiration = async (
       return;
     }
 
-    await saveGameState(discardedState);
-    io.to(tableId).emit("gameStateUpdate", discardedState);
+
 
     const nextState = {
       ...nextTurn(discardedState),
@@ -821,7 +826,7 @@ const handleTurnExpiration = async (
     };
 
     await saveGameState(nextState);
-    io.to(tableId).emit("turnExpired", {
+    await publish(io, tableId, "turnExpired", {
       type: "auto-discard",
       userId: actingPlayer.userId,
       username: actingPlayer.username,
@@ -829,18 +834,19 @@ const handleTurnExpiration = async (
       card: randomCard,
       message: `${actingPlayer.username} timed out. ${randomCard.rank} of ${randomCard.suit} was auto-discarded.`,
     });
-    io.to(tableId).emit("gameStateUpdate", nextState);
+    await publish(io, tableId, "gameStateUpdate", nextState);
     runTurnLoop(io, tableId, nextState);
   } catch (error) {
     console.error("Error while handling turn expiration:", error);
   } finally {
-    await redisClient.del(lockKey);
+    await release(lockKey, owner);
   }
 };
 
 const executeRoundTransition = async (io: Server, tableId: string) => {
   const roundLockKey = `lock:round-transition:${tableId}`;
-  const lockAcquired = await redisClient.set(roundLockKey, "locked", {
+  const owner = randomUUID();
+  const lockAcquired = await redisClient.set(roundLockKey, owner, {
     NX: true,
     EX: 20,
   });
@@ -850,17 +856,18 @@ const executeRoundTransition = async (io: Server, tableId: string) => {
   }
 
   try {
-    clearRoundTransitionTimer(tableId);
-    clearTurnExpiryTimer(tableId);
-
     let table = await Table.findById(tableId);
     if (!table) return;
     const tableMode = table.mode as GameMode;
     const previousGameState = await loadGameState(tableId);
-    if (!previousGameState || previousGameState.status !== "round-end") {
+    if (!previousGameState || previousGameState.status !== "round-end" ||
+        previousGameState.roundSettlementStatus !== 'settled' || !previousGameState.roundReadyDeadline ||
+        (previousGameState.roundReadyDeadline > Date.now() && (table.isPromo || !allRoundPlayersReady(previousGameState)))) {
       return;
     }
 
+    clearRoundTransitionTimer(tableId);
+    clearTurnExpiryTimer(tableId);
     if (!isContinuousMode(tableMode)) {
       table.status = "waiting";
       table.currentMatchId = undefined;
@@ -868,7 +875,7 @@ const executeRoundTransition = async (io: Server, tableId: string) => {
         table.activeContestId = undefined;
       }
       await table.save();
-      io.to(tableId).emit("tableUpdate", {
+      await publish(io, tableId, "tableUpdate", {
         message: "Competition session is complete. Start a new session to continue.",
         table,
         gameState: previousGameState,
@@ -959,41 +966,44 @@ const executeRoundTransition = async (io: Server, tableId: string) => {
       table.status = "waiting";
       table.currentMatchId = undefined;
       await table.save();
-      io.to(tableId).emit("tableUpdate", { message: "Waiting for players to start the next round.", table });
+      await publish(io, tableId, "tableUpdate", { message: "Waiting for players to start the next round.", table });
       return;
     }
 
     const nextDealerIndex =
       (previousGameState.currentDealerIndex + 1) % Math.max(1, playersWithDetails.length);
     console.log(`[DEALER] Dealer rotating from ${previousGameState.currentDealerIndex} to ${nextDealerIndex}`);
+    const transitionBase = await loadGameState(tableId);
+    if (transitionBase && transitionBase.status !== "round-end") return;
     let newGameState = await initializeRoundWithEconomy(table, playersWithDetails, { dealerIndex: nextDealerIndex });
+    newGameState.revision = transitionBase?.revision;
     await saveGameState(newGameState);
     await emitWalletBalanceUpdates(io, tableId, newGameState);
 
     if (newGameState.status === "round-end") {
       newGameState = await settleRoundAndBroadcast(io, tableId, newGameState);
-      io.to(tableId).emit("tableUpdate", {
+      await publish(io, tableId, "tableUpdate", {
         message: "Round ended on deal. Preparing next round...",
         table,
         gameState: newGameState,
       });
-      io.to(tableId).emit("initialGameState", newGameState);
+      await publish(io, tableId, "initialGameState", newGameState);
       return;
     }
 
-    io.to(tableId).emit("tableUpdate", { message: "Starting new round...", table, gameState: newGameState });
-    io.to(tableId).emit("initialGameState", newGameState);
-    io.to(tableId).emit("gameStateUpdate", newGameState);
+    await publish(io, tableId, "tableUpdate", { message: "Starting new round...", table, gameState: newGameState });
+    await publish(io, tableId, "initialGameState", newGameState);
+    await publish(io, tableId, "gameStateUpdate", newGameState);
     const roundResult = toEngineRoundResult(newGameState);
     if (roundResult) {
-      io.to(tableId).emit("roundResult", roundResult);
+      await publish(io, tableId, "roundResult", roundResult);
     }
 
     runTurnLoop(io, tableId, newGameState);
   } catch (e) {
     console.error("Error in round transition:", e);
   } finally {
-    await redisClient.del(roundLockKey);
+    await release(roundLockKey, owner);
   }
 };
 
@@ -1014,7 +1024,7 @@ const beginRoundReadyPhase = async (io: Server, tableId: string, gameState: IGam
   };
 
   await saveGameState(updatedGameState);
-  io.to(tableId).emit("gameStateUpdate", updatedGameState);
+  await publish(io, tableId, "gameStateUpdate", updatedGameState);
 
   const timer = setTimeout(() => {
     void executeRoundTransition(io, tableId);
@@ -1052,19 +1062,22 @@ const handleAITurn = async (io: Server, tableId: string) => {
     console.log(`[AI] Starting turn for ${currentPlayer.username} (${currentPlayer.userId})`);
 
     // Keep AI actions readable to humans and avoid stacking duplicate schedules.
+    const expectedTurn = gameState.turn;
+    const expectedDeadline = gameState.turnExpiresAt;
     const timer = setTimeout(async () => {
       aiTurnTimers.delete(tableId);
 
       // Reload state in case something changed
       gameState = await loadGameState(tableId);
-      if (!gameState) return;
+      if (!gameState || gameState.status !== "in-progress" || gameState.turn !== expectedTurn ||
+          gameState.turnExpiresAt !== expectedDeadline || Date.now() >= expectedDeadline) return;
 
       // Double check it's still AI turn
       const currentNow = gameState.players[gameState.currentPlayerIndex];
       if (!currentNow || currentNow.userId !== currentPlayer.userId || !currentNow.isAI) return;
 
       try {
-        const aiAction = getAIPlayerAction(gameState, currentPlayer.userId);
+        const aiAction = getAIPlayerAction(observeAI(gameState, currentPlayer.userId), currentPlayer.userId);
         console.log(`[AI] ${currentPlayer.username} chose action: ${aiAction.type}`);
 
         let updatedGameState = gameState;
@@ -1083,7 +1096,7 @@ const handleAITurn = async (io: Server, tableId: string) => {
            }
 
            await saveGameState(updatedGameState);
-           io.to(tableId).emit("gameStateUpdate", updatedGameState);
+           await publish(io, tableId, "gameStateUpdate", updatedGameState);
            runTurnLoop(io, tableId, updatedGameState);
            return;
 
@@ -1096,13 +1109,10 @@ const handleAITurn = async (io: Server, tableId: string) => {
                   return;
                }
 
-               await saveGameState(updatedGameState);
-               io.to(tableId).emit("gameStateUpdate", updatedGameState);
-                
-               console.log(`[DEBUG] AI Discard success. Moving to next turn.`);
+          console.log(`[DEBUG] AI Discard success. Moving to next turn.`);
                const nextGameState = nextTurn(updatedGameState);
                await saveGameState(nextGameState);
-               io.to(tableId).emit("gameStateUpdate", nextGameState);
+               await publish(io, tableId, "gameStateUpdate", nextGameState);
                runTurnLoop(io, tableId, nextGameState);
                return;
            }
@@ -1114,7 +1124,7 @@ const handleAITurn = async (io: Server, tableId: string) => {
                    return;
                }
                await saveGameState(updatedGameState);
-               io.to(tableId).emit("gameStateUpdate", updatedGameState);
+               await publish(io, tableId, "gameStateUpdate", updatedGameState);
                runTurnLoop(io, tableId, updatedGameState);
                return;
              }
@@ -1132,7 +1142,7 @@ const handleAITurn = async (io: Server, tableId: string) => {
                 return;
               }
               await saveGameState(updatedGameState);
-              io.to(tableId).emit("gameStateUpdate", updatedGameState);
+              await publish(io, tableId, "gameStateUpdate", updatedGameState);
               runTurnLoop(io, tableId, updatedGameState);
               return;
             }
@@ -1160,7 +1170,8 @@ const handleAITurn = async (io: Server, tableId: string) => {
 const handlePlayerLeave = async (io: Server, tableId: string, userId: string, username: string) => {
   console.log(`[LEAVE] Handling player leave for ${username} (${userId}) from table ${tableId}`);
   const lockKey = `lock:table:${tableId}`;
-  const lockAcquired = await redisClient.set(lockKey, "locked", {
+  const owner = randomUUID();
+  const lockAcquired = await redisClient.set(lockKey, owner, {
     NX: true,
     EX: 10,
   }); // Lock for 10s
@@ -1173,12 +1184,14 @@ const handlePlayerLeave = async (io: Server, tableId: string, userId: string, us
   try {
     console.log(`[RACE_FIX] Handling player leave for ${username} (${userId}) from table ${tableId}`);
     
+    const beforeLeave = await loadGameState(tableId);
+    if (beforeLeave?.status === "in-progress") return;
     // Atomically update the table to remove the player
-    const table = await Table.findByIdAndUpdate(
-      tableId,
+    const table = await Table.findOneAndUpdate(
+      { _id: tableId, "players.userId": new mongoose.Types.ObjectId(userId) },
       {
         $pull: { players: { userId: new mongoose.Types.ObjectId(userId) } },
-        $inc: { currentPlayerCount: -1 },
+        $inc: { currentPlayerCount: -1, __v: 1 },
       },
       { new: true } // Return the updated document
     );
@@ -1212,7 +1225,13 @@ const handlePlayerLeave = async (io: Server, tableId: string, userId: string, us
       // Clear all Redis data for this table
       await redisClient.del(`table:${tableId}:players`);
       await redisClient.hSet(`table:${tableId}`, "currentPlayerCount", "0");
-      await redisClient.del(`game:${tableId}`);
+      if (beforeLeave) await redisClient.eval(`
+        local raw = redis.call('GET', KEYS[1])
+        if raw and (cjson.decode(raw).revision or 0) == tonumber(ARGV[1]) then
+          return redis.call('DEL', KEYS[1])
+        end
+        return 0
+      `, { keys: [`game:${tableId}`], arguments: [String(beforeLeave.revision)] });
 
     } else if (table.currentPlayerCount < table.minPlayers && table.status === "in-game") {
       // If game was in progress and now not enough human players (but some humans remain)
@@ -1238,27 +1257,27 @@ const handlePlayerLeave = async (io: Server, tableId: string, userId: string, us
       }
       await redisClient.hSet(`table:${tableId}`, "currentPlayerCount", table.currentPlayerCount.toString());
 
-      let gameState = await loadGameState(tableId);
+      let gameState = beforeLeave;
       if (gameState) {
         // Remove AIs from game state
         gameState.players = gameState.players.filter(p => !p.isAI && p.userId !== userId);
         await saveGameState(gameState);
       }
-      io.to(tableId).emit("tableUpdate", { message: `${username} left, game reset due to insufficient players.`, table, gameState });
+      await publish(io, tableId, "tableUpdate", { message: `${username} left, game reset due to insufficient players.`, table, gameState });
 
     } else {
       // If game is still in-game and has enough players (potentially with AI remaining)
       // Or if it was already waiting, just update the table.
-      let gameState = await loadGameState(tableId);
+      let gameState = beforeLeave;
       if (gameState) {
         gameState.players = gameState.players.filter(p => p.userId !== userId); // Remove only the human player from game state
         await saveGameState(gameState);
-        io.to(tableId).emit("tableUpdate", { message: `${username} left the table.`, table, gameState });
+        await publish(io, tableId, "tableUpdate", { message: `${username} left the table.`, table, gameState });
       }
     }
 
-    io.to(tableId).emit("playerLeft", { userId });
-    emitLobbyEvent(io, {
+    await publish(io, tableId, "playerLeft", { userId });
+    if (!table.isPrivate) emitLobbyEvent(io, {
       type: "player_left",
       message: `${username} left ${table.name}.`,
       tableId,
@@ -1266,14 +1285,43 @@ const handlePlayerLeave = async (io: Server, tableId: string, userId: string, us
     });
     void emitLobbyPresence(io);
   } finally {
-    await redisClient.del(lockKey);
+    await release(lockKey, owner);
   }
 };
 
 
+function actionError(error: unknown) {
+  const message = error instanceof Error ? error.message : '';
+  if (/^(You (already|must)|Discard pile is empty|Cannot discard the card|Invalid spread:|Hand order |State changed\.|41 can only|Your starting hand)/.test(message)) return message;
+  return 'Action unavailable. Refresh the table state.';
+}
+
+function resumeTimers(io: Server, state: IGameState) {
+  const { tableId, roundReadyDeadline } = state;
+  runTurnLoop(io, tableId, state);
+  if (state.status === 'round-end' && state.roundSettlementStatus === 'settled' &&
+      roundReadyDeadline && !roundTransitionTimers.has(tableId)) {
+    roundTransitionTimers.set(tableId, setTimeout(() => {
+      roundTransitionTimers.delete(tableId);
+      void executeRoundTransition(io, tableId);
+    }, Math.max(0, roundReadyDeadline - Date.now())));
+  }
+}
+
+// Rebuild clocks only. A restart must not replay financial work.
+export async function resumeGames(io: Server) {
+  const tables = await Table.find({ status: 'in-game' }).select('_id').lean();
+  for (const table of tables) {
+    const state = await loadGameState(String(table._id));
+    if (state && state.tableId === String(table._id)) resumeTimers(io, state);
+  }
+}
+
 // Centralized event handler setup
 const setupSocketHandlers = (io: Server) => {
+  authenticate(io);
   io.on("connection", (socket: CustomSocket) => {
+    guard(socket);
     console.log(`User connected: ${socket.id}`);
 
     socket.on("joinLobby", async ({ userId, username }: { userId?: string; username?: string }) => {
@@ -1294,7 +1342,16 @@ const setupSocketHandlers = (io: Server) => {
       void emitLobbyPresence(io, true);
     });
 
-    socket.on("presenceHeartbeat", async ({ userId }: { userId?: string }) => {
+    socket.on("presenceHeartbeat", async ({ userId, revision }: { userId?: string; revision?: number }) => {
+      const id = socket.tableId ?? socket.spectatorTableId;
+      if (id) {
+        const latest = await loadGameState(id);
+        if (latest && latest.revision !== revision) {
+          await sendView(socket, id, "gameStateUpdate", latest);
+          resumeTimers(io, latest);
+        }
+      }
+      if (socket.tableId && userId) await redisClient.set(`online:${socket.tableId}:${userId}`, socket.id, { EX: 60 });
       if (userId) {
         await PresenceService.markOnline(userId);
       }
@@ -1319,6 +1376,10 @@ const setupSocketHandlers = (io: Server) => {
       inviteCode?: string;
       spectator?: boolean;
     }) => {
+      const joinKey = `lock:admission:${tableId}`;
+      const owner = randomUUID();
+      let acquired = false;
+      try {
       console.log(`[JOIN] User ${username} (${userId}) attempting to join table ${tableId}`);
       let table = await Table.findById(tableId);
       if (!table) {
@@ -1341,7 +1402,7 @@ const setupSocketHandlers = (io: Server) => {
       const activeTable = table;
 
       const enterPromoSpectator = async () => {
-        socket.join(tableId);
+        await socket.join(tableId);
         socket.userId = userId;
         socket.username = username;
         socket.isSpectator = true;
@@ -1352,15 +1413,16 @@ const setupSocketHandlers = (io: Server) => {
 
         try {
           const promoGameState = await ensurePromoGameState(io, activeTable, userId);
-          io.to(socket.id).emit("initialGameState", promoGameState);
+          resumeTimers(io, promoGameState);
+          await sendView(socket, tableId, "initialGameState", promoGameState);
           const roundResult = toEngineRoundResult(promoGameState);
           if (roundResult) {
-            io.to(socket.id).emit("roundResult", roundResult);
+            await sendView(socket, tableId, "roundResult", roundResult);
           }
           return true;
         } catch (error: any) {
           socket.emit("gameError", {
-            message: error?.message || "Unable to start promo spectator session.",
+            message: "Unable to start promo spectator session.",
           });
           return true;
         }
@@ -1390,7 +1452,7 @@ const setupSocketHandlers = (io: Server) => {
       }
 
       // Check if player is already in the table
-      const existingPlayer = table.players.find(p => p.userId.toString() === userId);
+      const existingPlayer = table.players.find(p => !p.isAI && p.userId.toString() === userId);
       const isOwner = table.createdBy?.toString() === userId;
 
       if (table.isPrivate && !hasPrivateVipBypass && !joiningUserIsVip) {
@@ -1401,10 +1463,11 @@ const setupSocketHandlers = (io: Server) => {
 
       if (existingPlayer) {
         console.log(`User ${username} (${userId}) is already in table ${tableId}. Rejoining.`);
-        socket.join(tableId);
+        await socket.join(tableId);
         socket.isSpectator = false;
         socket.spectatorTableId = undefined;
         socket.tableId = tableId;
+        await redisClient.set(`online:${tableId}:${userId}`, socket.id, { EX: 60 });
         socket.userId = userId;
         socket.username = username;
         await PresenceService.markOnline(userId);
@@ -1412,27 +1475,32 @@ const setupSocketHandlers = (io: Server) => {
 
         const gameState = await loadGameState(tableId);
         if (gameState) {
-          runTurnLoop(io, tableId, gameState);
+          resumeTimers(io, gameState);
           const roundResult = toEngineRoundResult(gameState);
           if (roundResult) {
-            io.to(socket.id).emit("roundResult", roundResult);
+            await sendView(socket, tableId, "roundResult", roundResult);
           }
-          return io.to(socket.id).emit("initialGameState", gameState); // Send existing state
+          await sendView(socket, tableId, "tableUpdate", { table });
+          return await sendView(socket, tableId, "initialGameState", gameState);
         } else {
-          return socket.emit("gameError", { message: "No active game state found for this table." });
+          return await sendView(socket, tableId, "tableUpdate", { table, message: "Waiting for players." });
         }
       }
 
+      acquired = !!await redisClient.set(joinKey, owner, { NX: true, EX: 30 });
+      if (!acquired) return socket.emit("gameError", { message: "Table busy. Please retry." });
+      const fresh = await Table.findById(tableId);
+      if (!fresh || fresh.__v !== table.__v) return socket.emit("gameError", { message: "Table changed. Please retry." });
       let validatedInvite: any | null = null;
       try {
         validatedInvite = await validateInviteForTable(table._id.toString(), inviteCode);
       } catch (error: any) {
         return socket.emit("gameError", {
-          message: error?.message || "Invite code is invalid or expired.",
+          message: "Invite code is invalid or expired.",
         });
       }
 
-      if (table.isPrivate && !isOwner && !validatedInvite) {
+      if (table.isPrivate && !isOwner && (!validatedInvite || !table.createdBy || String(validatedInvite.createdBy) !== String(table.createdBy))) {
         return socket.emit("gameError", { message: "Invite code required to join this private table." });
       }
 
@@ -1455,7 +1523,7 @@ const setupSocketHandlers = (io: Server) => {
           table.activeContestId = usdContest.contestId;
         } catch (error: any) {
           return socket.emit("gameError", {
-            message: error?.message || "Unable to join USD contest table.",
+            message: "Unable to join USD contest table.",
           });
         }
 
@@ -1514,16 +1582,17 @@ const setupSocketHandlers = (io: Server) => {
       await redisClient.hSet(`table:${tableId}`, "currentPlayerCount", table.currentPlayerCount.toString());
 
       // Join the socket room immediately so the player receives updates even if the game starts immediately
-      socket.join(tableId);
+      await socket.join(tableId);
       console.log(`Socket ${socket.id} explicitly joined room ${tableId} (Pre-game check)`);
       socket.isSpectator = false;
       socket.spectatorTableId = undefined;
       socket.tableId = tableId;
+      await redisClient.set(`online:${tableId}:${userId}`, socket.id, { EX: 60 });
       socket.userId = userId;
       socket.username = username;
 
       await PresenceService.markOnline(userId);
-      emitLobbyEvent(io, {
+      if (!table.isPrivate) emitLobbyEvent(io, {
         type: "table_join",
         message: `${username} joined ${table.name}.`,
         tableId,
@@ -1632,13 +1701,14 @@ const setupSocketHandlers = (io: Server) => {
           table.status = "waiting";
           await table.save();
           return socket.emit("gameError", {
-            message: error?.message || "Unable to start a new round for this table.",
+            message: "Unable to start a new round for this table.",
           });
         }
 
         table.currentMatchId = new mongoose.Types.ObjectId(); // Create a new Match ID for the table
         await table.save();
         await consumeInviteForJoin(validatedInvite, userId);
+        gameState.revision = existingGameState?.revision;
         await saveGameState(gameState);
         await emitWalletBalanceUpdates(io, tableId, gameState);
         if (gameState.status === "round-end") {
@@ -1657,11 +1727,11 @@ const setupSocketHandlers = (io: Server) => {
                 ? `${username} joined, game starting with AI.`
                 : `${username} joined, game starting now.`
             : `${username} joined, competition session starting.`;
-        io.to(tableId).emit("tableUpdate", { message: startMessage, table, gameState });
-        io.to(socket.id).emit("initialGameState", gameState);
+        await publish(io, tableId, "tableUpdate", { message: startMessage, table, gameState });
+        await sendView(socket, tableId, "initialGameState", gameState);
         const roundResult = toEngineRoundResult(gameState);
         if (roundResult) {
-          io.to(socket.id).emit("roundResult", roundResult);
+          await sendView(socket, tableId, "roundResult", roundResult);
         }
         runTurnLoop(io, tableId, gameState);
         return; // Exit after starting game
@@ -1674,27 +1744,33 @@ const setupSocketHandlers = (io: Server) => {
 
       let gameState: IGameState | null = await loadGameState(tableId);
       if (!gameState) {
-        io.to(tableId).emit("tableUpdate", {
+        await publish(io, tableId, "tableUpdate", {
           message: `${username} joined the table. Waiting for more players.`,
           table,
         });
         return;
       }
 
-      io.to(tableId).emit("tableUpdate", { message: `${username} joined the table.`, table, gameState });
-      io.to(socket.id).emit("initialGameState", gameState);
+      await publish(io, tableId, "tableUpdate", { message: `${username} joined the table.`, table, gameState });
+      await sendView(socket, tableId, "initialGameState", gameState);
       const roundResult = toEngineRoundResult(gameState);
       if (roundResult) {
-        io.to(socket.id).emit("roundResult", roundResult);
+        await sendView(socket, tableId, "roundResult", roundResult);
       }
       runTurnLoop(io, tableId, gameState);
+      } catch {
+        socket.emit("gameError", { message: "Join unavailable. Please reconnect." });
+      } finally {
+        socket.data.joining = false;
+        if (acquired) await release(joinKey, owner);
+      }
     });
 
     // Event: Player leaves a table (or disconnects)
-    socket.on("leaveTable", async ({ tableId, userId, username }: { tableId: string; userId: string; username: string }) => {
+    socket.on("leaveTable", async ({ authority, tableId, userId, username }: { authority: IGameState | null; tableId: string; userId: string; username: string }) => {
       console.log(`[LEAVE] User ${username} (${userId}) leaving table ${tableId}`);
       
-      const gameState = await loadGameState(tableId);
+      const gameState = authority;
       if (gameState && gameState.status === 'in-progress') {
         if (!isContinuousMode(gameState.mode)) {
           return socket.emit("gameError", { message: "This competition is locked until the match is complete." });
@@ -1716,8 +1792,8 @@ const setupSocketHandlers = (io: Server) => {
       }
     });
 
-    socket.on("requestLeaveTable", async ({ tableId, userId }: { tableId: string; userId: string }) => {
-      const gameState = await loadGameState(tableId);
+    socket.on("requestLeaveTable", async ({ authority, tableId, userId }: { authority: IGameState | null; tableId: string; userId: string }) => {
+      const gameState = authority;
       if (gameState && !isContinuousMode(gameState.mode)) {
         return socket.emit("gameError", { message: "Leave-between-rounds is only available in FREE_RTC_TABLE mode." });
       }
@@ -1736,8 +1812,8 @@ const setupSocketHandlers = (io: Server) => {
       socket.emit("ackLeaveRequest");
     });
 
-    socket.on("putIn", async ({ tableId, userId }: { tableId: string; userId: string }) => {
-      const gameState = await loadGameState(tableId);
+    socket.on("putIn", async ({ authority, tableId, userId }: { authority: IGameState; tableId: string; userId: string }) => {
+      const gameState = authority;
       if (!gameState || gameState.status !== "round-end") {
         return socket.emit("gameError", { message: "Put In is only available between rounds." });
       }
@@ -1757,8 +1833,12 @@ const setupSocketHandlers = (io: Server) => {
         roundReadyPlayerIds: Array.from(readySet),
       };
 
-      await saveGameState(updatedGameState);
-      io.to(tableId).emit("gameStateUpdate", updatedGameState);
+      try {
+        await saveGameState(updatedGameState);
+      } catch {
+        return socket.emit("gameError", { message: "State changed. Resync required." });
+      }
+      await publish(io, tableId, "gameStateUpdate", updatedGameState);
 
       if (allRoundPlayersReady(updatedGameState)) {
         await executeRoundTransition(io, tableId);
@@ -1766,12 +1846,12 @@ const setupSocketHandlers = (io: Server) => {
     });
 
     // Event: Player draws a card
-    socket.on("drawCard", async ({ tableId, userId, source }: { tableId: string; userId: string; source: 'deck' | 'discard' }) => {
+    socket.on("drawCard", async ({ authority, tableId, userId, source }: { authority: IGameState; tableId: string; userId: string; source: 'deck' | 'discard' }) => {
       console.log(`User ${userId} drew a card from ${source} in table ${tableId}`);
-      let gameState = await loadGameState(tableId);
+      let gameState = authority;
       if (gameState) {
         try {
-          const updatedGameState = await playerDrawCard(gameState, userId, source);
+          const updatedGameState = await playerDrawCard(gameState, socket.data.actor, source);
           if (updatedGameState.status === "round-end") {
              await settleRoundAndBroadcast(io, tableId, updatedGameState);
              console.log(`Round ended (Deck Empty) in table ${tableId}`);
@@ -1779,19 +1859,19 @@ const setupSocketHandlers = (io: Server) => {
           }
 
           await saveGameState(updatedGameState);
-          io.to(tableId).emit("gameStateUpdate", updatedGameState);
+          await publish(io, tableId, "gameStateUpdate", updatedGameState);
           runTurnLoop(io, tableId, updatedGameState);
 
         } catch (error: any) {
-          socket.emit("gameError", { message: error.message });
+          socket.emit("gameError", { message: actionError(error) });
         }
       }
     });
 
     // Event: Player discards a card
-    socket.on("discardCard", async ({ tableId, userId, card }: { tableId: string; userId: string; card: Card }) => {
+    socket.on("discardCard", async ({ authority, tableId, userId, card }: { authority: IGameState; tableId: string; userId: string; card: Card }) => {
       console.log(`User ${userId} discarded ${card.rank} of ${card.suit} in table ${tableId}`);
-      let gameState = await loadGameState(tableId);
+      let gameState = authority;
       if (gameState) {
         try {
           const updatedGameState = await playerDiscardCard(gameState, userId, card);
@@ -1801,25 +1881,22 @@ const setupSocketHandlers = (io: Server) => {
             return;
           }
 
-          await saveGameState(updatedGameState);
-          io.to(tableId).emit("gameStateUpdate", updatedGameState);
-          
           // After discarding, it\'s usually the next player\'s turn
           const nextGameState = nextTurn(updatedGameState);
           
           await saveGameState(nextGameState);
-          io.to(tableId).emit("gameStateUpdate", nextGameState);
+          await publish(io, tableId, "gameStateUpdate", nextGameState);
           runTurnLoop(io, tableId, nextGameState);
         } catch (error: any) {
-          socket.emit("gameError", { message: error.message });
+          socket.emit("gameError", { message: actionError(error) });
         }
       }
     });
 
     // Event: Player spreads cards
-    socket.on("spread", async ({ tableId, userId, cards }: { tableId: string; userId: string; cards: Card[] }) => {
+    socket.on("spread", async ({ authority, tableId, userId, cards }: { authority: IGameState; tableId: string; userId: string; cards: Card[] }) => {
       console.log(`User ${userId} spread cards ${cards.map(c => c.rank).join(", ")} in table ${tableId}`);
-      let gameState = await loadGameState(tableId);
+      let gameState = authority;
       if (gameState) {
         try {
           const updatedGameState = await playerSpreadCards(gameState, userId, cards);
@@ -1829,22 +1906,22 @@ const setupSocketHandlers = (io: Server) => {
             await settleRoundAndBroadcast(io, tableId, updatedGameState);
           } else {
             await saveGameState(updatedGameState);
-            io.to(tableId).emit("gameStateUpdate", updatedGameState);
+            await publish(io, tableId, "gameStateUpdate", updatedGameState);
             runTurnLoop(io, tableId, updatedGameState);
             // If not Reem, proceed to discard or next turn logic
             // For Tonk, usually after spreading, you must discard one card.
             // This logic will be more complex and managed by turn flow.
           }
         } catch (error: any) {
-          socket.emit("gameError", { message: error.message });
+          socket.emit("gameError", { message: actionError(error) });
         }
       }
     });
 
     // Event: Player hits a spread
-    socket.on("hit", async ({ tableId, userId, card, targetPlayerId, targetSpreadIndex }: { tableId: string; userId: string; card: Card; targetPlayerId: string; targetSpreadIndex: number }) => {
+    socket.on("hit", async ({ authority, tableId, userId, card, targetPlayerId, targetSpreadIndex }: { authority: IGameState; tableId: string; userId: string; card: Card; targetPlayerId: string; targetSpreadIndex: number }) => {
       console.log(`User ${userId} hit spread of ${targetPlayerId} with ${card.rank} in table ${tableId}`);
-      let gameState = await loadGameState(tableId);
+      let gameState = authority;
       if (gameState) {
         try {
           const updatedGameState = await playerHitSpread(gameState, userId, card, targetPlayerId, targetSpreadIndex);
@@ -1855,34 +1932,34 @@ const setupSocketHandlers = (io: Server) => {
           }
 
           await saveGameState(updatedGameState);
-          io.to(tableId).emit("gameStateUpdate", updatedGameState);
+          await publish(io, tableId, "gameStateUpdate", updatedGameState);
           runTurnLoop(io, tableId, updatedGameState);
           // After hitting, the player must discard one card.
           // This logic will be more complex and managed by turn flow.
         } catch (error: any) {
-          socket.emit("gameError", { message: error.message });
+          socket.emit("gameError", { message: actionError(error) });
         }
       }
     });
 
     // Event: Player declares 41
-    socket.on("declare41", async ({ tableId, userId }: { tableId: string; userId: string }) => {
+    socket.on("declare41", async ({ authority, tableId, userId }: { authority: IGameState; tableId: string; userId: string }) => {
       console.log(`User ${userId} declared 41 in table ${tableId}`);
-      let gameState = await loadGameState(tableId);
+      let gameState = authority;
       if (gameState) {
         try {
           const updatedGameState = await playerDeclare41(gameState, userId);
           await settleRoundAndBroadcast(io, tableId, updatedGameState);
         } catch (error: any) {
-          socket.emit("gameError", { message: error.message });
+          socket.emit("gameError", { message: actionError(error) });
         }
       }
     });
 
     // Event: Player drops
-    socket.on("drop", async ({ tableId, userId }: { tableId: string; userId: string }) => {
+    socket.on("drop", async ({ authority, tableId, userId }: { authority: IGameState; tableId: string; userId: string }) => {
       console.log(`User ${userId} dropped in table ${tableId}`);
-      let gameState = await loadGameState(tableId);
+      let gameState = authority;
       if (gameState) {
         try {
           const updatedGameState = await playerDrop(gameState, userId);
@@ -1890,7 +1967,7 @@ const setupSocketHandlers = (io: Server) => {
           console.log(`Player ${userId} dropped. Round ends.`);
           await settleRoundAndBroadcast(io, tableId, updatedGameState);
         } catch (error: any) {
-          socket.emit("gameError", { message: error.message });
+          socket.emit("gameError", { message: actionError(error) });
         }
       }
     });
@@ -1900,18 +1977,18 @@ const setupSocketHandlers = (io: Server) => {
       console.log(`User ${socket.id} requested initial game state for table ${tableId}`);
       const gameState = await loadGameState(tableId);
       if (gameState) {
-        socket.emit("initialGameState", gameState);
+        await sendView(socket, tableId, "initialGameState", gameState);
         const roundResult = toEngineRoundResult(gameState);
         if (roundResult) {
-          socket.emit("roundResult", roundResult);
+          await sendView(socket, tableId, "roundResult", roundResult);
         }
       } else {
         socket.emit("gameError", { message: "No active game state found for this table." });
       }
     });
 
-    socket.on("reorderHand", async ({ tableId, userId, handOrder }: { tableId: string; userId: string; handOrder: string[] }) => {
-      let gameState = await loadGameState(tableId);
+    socket.on("reorderHand", async ({ authority, tableId, userId, handOrder }: { authority: IGameState; tableId: string; userId: string; handOrder: string[] }) => {
+      let gameState = authority;
       if (!gameState) {
         return socket.emit("gameError", { message: "No active game state found for this table." });
       }
@@ -1919,9 +1996,9 @@ const setupSocketHandlers = (io: Server) => {
       try {
         const updatedGameState = reorderPlayerHand(gameState, userId, handOrder);
         await saveGameState(updatedGameState);
-        io.to(tableId).emit("gameStateUpdate", updatedGameState);
+        await publish(io, tableId, "gameStateUpdate", updatedGameState);
       } catch (error: any) {
-        socket.emit("gameError", { message: error.message });
+        socket.emit("gameError", { message: actionError(error) });
       }
     });
 
@@ -1930,13 +2007,22 @@ const setupSocketHandlers = (io: Server) => {
       console.log(`Generic game action received: ${actionType} from ${socket.id} in table ${tableId} with payload:`, payload);
       // A more robust game engine would centralize action dispatch here
       // For now, direct event handlers are used for specific actions.
-      // io.to(tableId).emit("gameStateUpdate", { /* updated game state */ });
+
     });
 
     socket.on("disconnect", async () => {
       console.log(`[disconnect] User disconnected: ${socket.id}`);
       if (!socket.isSpectator && socket.tableId && socket.userId && socket.username) {
-        await handlePlayerLeave(io, socket.tableId, socket.userId, socket.username);
+        // Active seats follow the normal turn and ready deadlines. A broken link is not a leave.
+        const { tableId, userId, username } = socket;
+        setTimeout(async () => {
+          try {
+            if (await redisClient.exists(`online:${tableId}:${userId}`)) return;
+            const table = await Table.findById(tableId);
+            if (table?.status === 'waiting' && table.players.some(p => String(p.userId) === userId))
+              await handlePlayerLeave(io, tableId, userId, username);
+          } catch { console.warn("Waiting seat cleanup deferred"); }
+        }, 65000).unref();
       }
       void emitLobbyPresence(io, true);
     });

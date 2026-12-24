@@ -87,6 +87,7 @@ const tableSchema = new Schema({
   },
 }, {
   timestamps: true,
+  optimisticConcurrency: true,
 });
 
 export interface ITable {

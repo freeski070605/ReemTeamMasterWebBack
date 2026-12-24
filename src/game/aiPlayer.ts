@@ -1,4 +1,6 @@
-import { IGameState, calculateHandValue, canHitSpread, isValidSpread } from './gameEngine';
+import type { observeAI } from './views';
+type Observation = ReturnType<typeof observeAI>;
+import { calculateHandValue, canHitSpread, isValidSpread } from './gameEngine';
 import { Card, CardRank } from './deck';
 
 interface AIPlayerAction {
@@ -93,7 +95,7 @@ const findPossibleSpreads = (hand: Card[]): Card[][] => {
 const countSpreadsContainingCard = (hand: Card[], targetCard: Card): number =>
   findPossibleSpreads(hand).filter((spread) => spread.some((card) => isSameCard(card, targetCard))).length;
 
-const cardCanHitAnySpread = (gameState: IGameState, aiPlayerId: string, card: Card): boolean =>
+const cardCanHitAnySpread = (gameState: Observation, aiPlayerId: string, card: Card): boolean =>
   gameState.players.some((player) =>
     player.spreads.some((spread) => {
       if (player.userId === aiPlayerId && spread.some((spreadCard) => isSameCard(spreadCard, card))) {
@@ -142,7 +144,7 @@ const getRunSupportScore = (hand: Card[], targetCard: Card): number => {
 };
 
 const getCardKeepScore = (
-  gameState: IGameState,
+  gameState: Observation,
   aiPlayerId: string,
   hand: Card[],
   card: Card
@@ -166,7 +168,7 @@ const getCardKeepScore = (
 };
 
 const chooseDiscardCard = (
-  gameState: IGameState,
+  gameState: Observation,
   aiPlayerId: string,
   hand: Card[],
   restrictedCardId: string | null
@@ -197,7 +199,7 @@ const chooseDiscardCard = (
   })[0];
 };
 
-const chooseBestSpread = (gameState: IGameState, aiPlayerId: string, hand: Card[]): AISpreadChoice | null => {
+const chooseBestSpread = (gameState: Observation, aiPlayerId: string, hand: Card[]): AISpreadChoice | null => {
   const possibleSpreads = findPossibleSpreads(hand);
   if (possibleSpreads.length === 0) {
     return null;
@@ -241,7 +243,7 @@ const chooseBestSpread = (gameState: IGameState, aiPlayerId: string, hand: Card[
   return spreadChoices[0] ?? null;
 };
 
-const chooseBestHit = (gameState: IGameState, aiPlayerId: string, hand: Card[]): AIHitChoice | null => {
+const chooseBestHit = (gameState: Observation, aiPlayerId: string, hand: Card[]): AIHitChoice | null => {
   if (hand.length === 0) {
     return null;
   }
@@ -270,7 +272,7 @@ const chooseBestHit = (gameState: IGameState, aiPlayerId: string, hand: Card[]):
         const lockIncrease = hittingOpponent
           ? (alreadyHitThisTurn ? 0 : player.hitLockCounter > 0 ? 1 : 2)
           : 0;
-        const targetHandValue = calculateHandValue(player.hand);
+        const estimatedValue = player.handCount * 6;
 
         let score = card.value * 8 - calculateHandValue(remainingHand);
 
@@ -280,8 +282,8 @@ const chooseBestHit = (gameState: IGameState, aiPlayerId: string, hand: Card[]):
 
         if (hittingOpponent) {
           score += lockIncrease * 22;
-          score += Math.max(0, 12 - targetHandValue) * 4;
-          if (!player.isHitLocked && targetHandValue <= 8) {
+          score += Math.max(0, 12 - estimatedValue) * 4;
+          if (!player.isHitLocked && estimatedValue <= 8) {
             score += 20;
           }
         } else {
@@ -383,7 +385,7 @@ const getRunClusterScore = (hand: Card[]): number => {
   return score;
 };
 
-const getReemPotentialScore = (gameState: IGameState, aiPlayerId: string, hand: Card[]): number => {
+const getReemPotentialScore = (gameState: Observation, aiPlayerId: string, hand: Card[]): number => {
   const aiPlayer = gameState.players.find((player) => player.userId === aiPlayerId);
   const spreadChoice = chooseBestSpread(gameState, aiPlayerId, hand);
   const hitChoice = chooseBestHit(gameState, aiPlayerId, hand);
@@ -410,7 +412,7 @@ const getReemPotentialScore = (gameState: IGameState, aiPlayerId: string, hand: 
   return score;
 };
 
-const shouldKeepPushingForReem = (gameState: IGameState, aiPlayerId: string, hand: Card[]): boolean => {
+const shouldKeepPushingForReem = (gameState: Observation, aiPlayerId: string, hand: Card[]): boolean => {
   if (shouldDrawFromDiscard(gameState, aiPlayerId, hand)) {
     return true;
   }
@@ -418,7 +420,7 @@ const shouldKeepPushingForReem = (gameState: IGameState, aiPlayerId: string, han
   return getReemPotentialScore(gameState, aiPlayerId, hand) >= 20;
 };
 
-const canSafelyDrop = (gameState: IGameState, aiPlayerId: string): boolean => {
+const canSafelyDrop = (gameState: Observation, aiPlayerId: string): boolean => {
   const aiPlayer = gameState.players.find((player) => player.userId === aiPlayerId);
   if (!aiPlayer || aiPlayer.isHitLocked || aiPlayer.hitLockCounter > 0) {
     return false;
@@ -433,18 +435,10 @@ const canSafelyDrop = (gameState: IGameState, aiPlayerId: string): boolean => {
     return false;
   }
 
-  const lowestOpponentScore = gameState.players
-    .filter((player) => player.userId !== aiPlayerId)
-    .reduce((lowest, player) => Math.min(lowest, calculateHandValue(player.hand)), Number.POSITIVE_INFINITY);
-
-  if (aiHandValue >= lowestOpponentScore) {
-    return false;
-  }
-
   return !shouldKeepPushingForReem(gameState, aiPlayerId, aiPlayer.hand);
 };
 
-const shouldDrawFromDiscard = (gameState: IGameState, aiPlayerId: string, hand: Card[]): boolean => {
+const shouldDrawFromDiscard = (gameState: Observation, aiPlayerId: string, hand: Card[]): boolean => {
   const topDiscard = gameState.discardPile[gameState.discardPile.length - 1];
   if (!topDiscard) {
     return false;
@@ -475,12 +469,12 @@ const shouldDrawFromDiscard = (gameState: IGameState, aiPlayerId: string, hand: 
   );
 };
 
-export const getAIPlayerAction = (gameState: IGameState, aiPlayerId: string): AIPlayerAction => {
+export const getAIPlayerAction = (gameState: Observation, aiPlayerId: string): AIPlayerAction => {
   console.log(`[DEBUG] getAIPlayerAction called for ${aiPlayerId}. Current Turn Index: ${gameState.currentPlayerIndex}`);
   const aiPlayer = gameState.players.find((player) => player.userId === aiPlayerId);
   const currentPlayer = gameState.players[gameState.currentPlayerIndex];
 
-  if (!aiPlayer || !currentPlayer || currentPlayer.userId !== aiPlayerId) {
+  if (!aiPlayer?.isAI || !currentPlayer || currentPlayer.userId !== aiPlayerId) {
     return { type: 'none' };
   }
 

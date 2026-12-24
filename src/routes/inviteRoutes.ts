@@ -19,14 +19,14 @@ const getParam = (value: string | string[]): string => {
 
 const generateInviteCode = async (): Promise<string> => {
   for (let i = 0; i < 5; i += 1) {
-    const code = randomBytes(4).toString('hex');
+    const code = randomBytes(16).toString('hex');
     const exists = await Invite.exists({ code });
     if (!exists) {
       return code;
     }
   }
 
-  return `${randomBytes(4).toString('hex')}${Date.now().toString(36).slice(-2)}`;
+  return `${randomBytes(16).toString('hex')}${Date.now().toString(36).slice(-2)}`;
 };
 
 const isInviteUsable = (invite: any) => {
@@ -75,6 +75,9 @@ router.post('/', authMiddleware, async (req: Request, res: Response) => {
       const table = await Table.findById(tableId);
       if (!table) {
         return res.status(404).json({ message: 'Table not found.' });
+      }
+      if (table.isPromo || (table.isPrivate && String(table.createdBy) !== req.user?.id)) {
+        return res.status(403).json({ message: 'Invite unavailable.' });
       }
       resolvedTableId = table._id;
     }

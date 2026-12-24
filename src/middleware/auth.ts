@@ -1,8 +1,9 @@
+import { playerSession } from '../utils/playerSession';
 import { Request, Response, NextFunction } from 'express';
 import { verifyToken, ITokenPayload } from '../utils/jwt';
 
 
-const authMiddleware = (req: Request, res: Response, next: NextFunction) => {
+const authMiddleware = async (req: Request, res: Response, next: NextFunction) => {
   // Get token from header
   let token = req.header("x-auth-token");
 
@@ -24,6 +25,11 @@ const authMiddleware = (req: Request, res: Response, next: NextFunction) => {
     const decoded = verifyToken(token);
     if (!decoded) {
       return res.status(401).json({ message: "Token is not valid" });
+    }
+    if (/^\/api\/(tables|invites|contests|tournaments|admin)(\/|$)/.test(req.baseUrl)) {
+      const actor = await playerSession(decoded);
+      if (!actor) return res.status(401).json({ message: 'Token is not valid' });
+      Object.assign(decoded, actor);
     }
     req.user = decoded;
     next();

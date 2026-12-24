@@ -22,7 +22,7 @@ router.get('/overview', async (_req: Request, res: Response) => {
     const visibleTables = tables.filter((table) => !table.isPromo);
 
     const featuredTable =
-      [...visibleTables].sort((a, b) => {
+      visibleTables.filter(table => !table.isPrivate).sort((a, b) => {
         if (a.status !== b.status) {
           return a.status === 'in-game' ? -1 : 1;
         }

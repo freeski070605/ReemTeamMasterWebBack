@@ -10,7 +10,11 @@ const console={log(){},warn(){},error(){}}
 let seed=20261224
 Math.random=()=>((seed=Math.imul(1664525,seed)+1013904223>>>0)/4294967296)
 Date.now=()=>1700000000000
-const redisClient={get:k=>memory.get(k),set(k,v,opts){
+const redisClient={eval(script,{keys:[k],arguments:[expected,next]}){
+ const revision=memory.has(k)?JSON.parse(memory.get(k)).revision??0:-1
+ if(revision!==Number(expected))return 0
+ memory.set(k,next);return 1
+},get:k=>memory.get(k),set(k,v,opts){
  if(opts?.NX && memory.has(k))return null
  memory.set(k,v);return 'OK'
 }}
@@ -41,6 +45,7 @@ load('services/rtcEconomyService','./rtcEconomyService')
 load('game/deck','./deck')
 load('game/gameEngine','./gameEngine')
 run("modules['../game/gameEngine']=modules['./gameEngine']")
+load('game/views','./views')
 load('game/aiPlayer','ai')
 load('services/financialService','./financialService')
 load('services/modeController','mode','\nexport {calculateRoundSettlement,getRoundReference,getSettlementReference};')

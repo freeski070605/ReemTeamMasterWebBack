@@ -63,22 +63,39 @@ await check('settled retry short circuit',async()=>{
 })
 await check('R01 draw actor independent of client identity',()=>ok(!/playerDrawCard\(gameState, userId, source\)/.test(socketSource.split('socket.on("drawCard"')[1].split('socket.on(')[0]),'source forwards payload actor'))
 await check('R02 room view excludes deck and other hands',async()=>{
- ok(socketSource.includes('io.to(tableId).emit("gameStateUpdate", updatedGameState)'),'review changed projection')
- const view=JSON.parse(JSON.stringify(await g.playerDrawCard(state,'d')))
+ ok(socketSource.includes('publish(io, tableId, "gameStateUpdate", updatedGameState)'),'review changed projection')
+ const view=JSON.parse(JSON.stringify(local('./views').snapshot(await g.playerDrawCard(state,'d'),'d')))
  ok(!view.deck&&!view.players[0].hand,'raw draw result contains deck and opponent hand')
 })
 await check('R03 AI hidden score invariance',()=>{
- const act=h=>local('ai').getAIPlayerAction({...state,currentPlayerIndex:0,players:[
+ const act=h=>local('ai').getAIPlayerAction(local('./views').observeAI({...state,currentPlayerIndex:0,players:[
  {...state.players[0],isAI:true,hand:cards('5C 7D'),hasDrawnAnyCard:true},
- {...state.players[1],hand:cards(h)}]},'a').type
+ {...state.players[1],hand:cards(h)}]},'a'),'a').type
  const a=act('KingH JackS'),b=act('2H 3S')
  ok(a===b,a+' vs '+b)
+})
+await check('AI observations and complete decisions ignore hidden permutations with seed 90210',()=>{
+ const views=local('./views')
+ const actor={...state.players[0],isAI:true,hasDrawnThisTurn:true,hand:cards('5C 7D JackH 4S')}
+ const variant=(hand,deck)=>({...state,currentPlayerIndex:0,deck,players:[actor,
+  {...state.players[1],hand,startingHandValue:g.calculateHandValue(hand),spreads:[cards('5H 5S 5D')]}]})
+ const a=variant(cards('KingH JackS'),state.deck), b=variant(cards('2H 3S'),[...state.deck].reverse())
+ const observe=s=>JSON.stringify(views.observeAI(s,'a'))
+ const decide=s=>{seed=90210;return JSON.stringify(local('ai').getAIPlayerAction(views.observeAI(s,'a'),'a'))}
+ ok(observe(a)===observe(b)&&decide(a)===decide(b))
+ ok(!('deck' in views.observeAI(a,'a'))&&views.observeAI(a,'a').players[1].hand.length===0)
+})
+await check('spectators and unknown seats receive counts only',()=>{
+ for(const id of [undefined,'unknown']){
+  const view=JSON.parse(JSON.stringify(local('./views').snapshot(state,id)))
+  ok(!view.deck&&view.players.every(p=>p.handCount===5&&!p.hand&&!p.handOrder&&!p.startingHandValue))
+ }
 })
 await check('R04 stale snapshot cannot erase newer state',async()=>{
  await g.saveGameState(state)
  const a=await g.loadGameState('fixture'),b=await g.loadGameState('fixture')
  await g.saveGameState(await g.playerDrawCard(a,'d'))
- await g.saveGameState(b)
+ let rejected=false;try{await g.saveGameState(b)}catch(e){rejected=e.message.includes('Resync')}ok(rejected)
  ok((await g.loadGameState('fixture')).deck.length===19,'stale save restored 20 cards')
 })
 await check('R04 stable round reference through draw',async()=>{
@@ -137,9 +154,9 @@ await check('gross versus stake-adjusted example',()=>{
  ok(result.payouts.a===4&&result.payouts.a-end.lockedAntes.a===3)
 })
 await check('rejoin snapshot preserves deadline seat order and hand',async()=>{
- const drawn=await g.playerDrawCard(state,'d')
+ const drawn=await g.playerDrawCard({...state,tableId:'resume',revision:undefined},'d')
  await g.saveGameState(drawn)
- const resumed=await g.loadGameState('fixture')
+ const resumed=await g.loadGameState('resume')
  ok(resumed.turnExpiresAt===drawn.turnExpiresAt&&resumed.players[resumed.currentPlayerIndex].userId==='d')
  ok(ids(resumed.players[3].hand)===ids(drawn.players[3].hand))
 })

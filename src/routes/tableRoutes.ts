@@ -208,26 +208,7 @@ router.get(
   '/',
   async (req, res) => {
     try {
-      const includePrivate =
-        req.query.includePrivate ===
-        'true';
-
-      const query =
-        includePrivate
-          ? {
-              isPromo: {
-                $ne: true
-              }
-            }
-          : {
-              isPrivate: {
-                $ne: true
-              },
-
-              isPromo: {
-                $ne: true
-              }
-            };
+      const query = { isPrivate: { $ne: true }, isPromo: { $ne: true } };
 
       const tables =
         await Table.find(query)
@@ -834,7 +815,7 @@ router.post(
       await table.save();
 
       const code =
-        randomBytes(4)
+        randomBytes(16)
           .toString('hex');
 
       const invite =

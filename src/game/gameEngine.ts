@@ -34,6 +34,7 @@ type AutomaticWinResult = {
 
 // Represents the live state of a game table in Redis
 export interface IGameState {
+  revision?: number;
   tableId: string;
   mode?: GameMode;
   contestId?: string | null;
@@ -497,7 +498,19 @@ export const initializeGame = async (
  * @param gameState The game state to save.
  */
 export const saveGameState = async (gameState: IGameState) => {
-  await redisClient.set(`game:${gameState.tableId}`, JSON.stringify(gameState));
+  const expected = gameState.revision ?? -1;
+  const revision = Math.max(Date.now(), expected + 1);
+  const committed = await redisClient.eval(`
+    local raw = redis.call('GET', KEYS[1])
+    local current = -1
+    if raw then current = cjson.decode(raw).revision or 0 end
+    if current ~= tonumber(ARGV[1]) then return 0 end
+    redis.call('SET', KEYS[1], ARGV[2])
+    return 1
+  `, { keys: [`game:${gameState.tableId}`],
+    arguments: [String(expected), JSON.stringify({ ...gameState, revision })] });
+  if (committed !== 1) throw Error('State changed. Resync required.');
+  gameState.revision = revision;
 };
 
 /**
@@ -510,7 +523,7 @@ export const loadGameState = async (tableId: string): Promise<IGameState | null>
   if (!gameStateString) {
     return null;
   }
-  return normalizeTurnTrackingState(JSON.parse(gameStateString) as IGameState);
+  return normalizeTurnTrackingState({ revision: 0, ...JSON.parse(gameStateString) });
 };
 
 /**

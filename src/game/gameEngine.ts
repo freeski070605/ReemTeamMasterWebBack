@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { Card, createDeck, shuffleDeck, dealCards, CardRank, CardSuit } from './deck';
 import { redisClient } from '../config/redis';
 import { resolveStakeAmountForMode } from '../config/economy';
@@ -34,6 +35,7 @@ type AutomaticWinResult = {
 
 // Represents the live state of a game table in Redis
 export interface IGameState {
+  roundId?: string;
   revision?: number;
   tableId: string;
   mode?: GameMode;
@@ -444,6 +446,7 @@ export const initializeGame = async (
   const turnStartTime = Date.now();
 
   let initialGameState: IGameState = {
+    roundId: randomUUID(),
     tableId: table._id.toString(),
     mode: table.mode,
     contestId: table.activeContestId ?? null,

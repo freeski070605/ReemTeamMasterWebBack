@@ -318,7 +318,7 @@ const handleSquareWebhook = async (req: Request, res: Response) => {
       readMetadataString(payment?.note ?? payment?.payment_note ?? payment?.paymentNote)
     );
 
-    if (!paymentId || !Number.isFinite(amountMinor) || amountMinor <= 0) {
+    if (!paymentId || !Number.isSafeInteger(amountMinor) || amountMinor <= 0 || currency !== 'USD') {
       console.error(`Square Webhook: Missing payment id or amount in ${type} completion event.`);
       return res.status(400).json({ message: 'Missing payment amount information.' });
     }

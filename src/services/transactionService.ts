@@ -9,12 +9,12 @@ export class TransactionService {
     currency: ITransaction['currency'];
     status: ITransaction['status'];
     details?: ITransaction['details'];
-  }): Promise<ITransaction> {
+  }, session?: mongoose.ClientSession): Promise<ITransaction> {
     const transaction = new Transaction({
       ...transactionData,
       userId: new mongoose.Types.ObjectId(transactionData.userId),
     });
-    await transaction.save();
+    await transaction.save({ session });
     return transaction;
   }
 }

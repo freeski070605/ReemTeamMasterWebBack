@@ -56,7 +56,7 @@ async function main(){
  console.log('PASS concurrent withdrawals without overdraft')
  console.log('7 real MongoDB checks passed')
 }
-main().catch(e=>{console.error('FAIL',e.name,e.code||'',String(e.message).replace(/mongodb(?:\\+srv)?:\\/\\/[^\\s]+/gi,'[redacted]'));process.exitCode=1}).finally(async()=>{
+main().catch(e=>{console.error('FAIL',e.name,e.code||'',String(e.message).split(uri || '[missing URI]').join('[redacted]').replace(/mongodb[^ ]+/gi,'[redacted]'));process.exitCode=1}).finally(async()=>{
  try {
    if(mongoose.connection.readyState===1 && mongoose.connection.name===dbName){
      await mongoose.connection.dropDatabase()

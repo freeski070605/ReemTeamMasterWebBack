@@ -19,7 +19,9 @@ const redisClient={eval(script,{keys:[k],arguments:[expected,next]}){
  memory.set(k,v);return 'OK'
 }}
 let wallet,ledger=[],failLedger=false,saved
+let fixtureRoundId=0
 Object.assign(modules,{
+ 'node:crypto':{randomUUID:()=> 'fixture-round-'+(++fixtureRoundId)},
  '../config/redis':{redisClient},
  '../config/economy':{resolveStakeAmountForMode:()=>1},
  './transactionService':{TransactionService:{createTransaction:()=>{}}},

@@ -215,6 +215,14 @@ export class FinancialService {
 
     return mongoose.connection.transaction(async (session) => {
       const wallet = await getWalletByUserId(userId, session);
+      const roundReference = typeof metadata.referenceId === 'string' ? metadata.referenceId : undefined;
+      if (roundReference) {
+        const prior = await LedgerEntry.findOne({userId, currency:'USD', eventType:'USD_PRIVATE_TABLE_ENTRY', referenceType:'table_round', referenceId:roundReference}).session(session);
+        if (prior) {
+          if (prior.amount !== stake) throw new Error('Private table operation reference conflict.');
+          return wallet;
+        }
+      }
       if (wallet.usdBalance < stake) {
         throw new Error('Insufficient USD balance to join this private table.');
       }
@@ -231,8 +239,8 @@ export class FinancialService {
         direction: 'debit',
         amount: stake,
         balanceAfter: wallet.usdBalance,
-        referenceType: 'table',
-        referenceId: tableId,
+        referenceType: roundReference ? 'table_round' : 'table',
+        referenceId: roundReference ?? tableId,
         metadata,
       }, session);
   
@@ -250,6 +258,14 @@ export class FinancialService {
 
     return mongoose.connection.transaction(async (session) => {
       const wallet = await getWalletByUserId(userId, session);
+      const roundReference = typeof metadata.referenceId === 'string' ? metadata.referenceId : undefined;
+      if (roundReference) {
+        const prior = await LedgerEntry.findOne({userId, currency:'USD', eventType:'USD_PRIVATE_TABLE_PENALTY', referenceType:'table_round', referenceId:roundReference}).session(session);
+        if (prior) {
+          if (prior.amount !== amount) throw new Error('Private table operation reference conflict.');
+          return wallet;
+        }
+      }
       if (wallet.usdBalance < amount) {
         throw new Error('Insufficient USD balance for private table penalty.');
       }
@@ -266,8 +282,8 @@ export class FinancialService {
         direction: 'debit',
         amount,
         balanceAfter: wallet.usdBalance,
-        referenceType: 'table',
-        referenceId: tableId,
+        referenceType: roundReference ? 'table_round' : 'table',
+        referenceId: roundReference ?? tableId,
         metadata,
       }, session);
   
@@ -285,6 +301,14 @@ export class FinancialService {
 
     return mongoose.connection.transaction(async (session) => {
       const wallet = await getWalletByUserId(userId, session);
+      const roundReference = typeof metadata.referenceId === 'string' ? metadata.referenceId : undefined;
+      if (roundReference) {
+        const prior = await LedgerEntry.findOne({userId, currency:'USD', eventType:'USD_PRIVATE_TABLE_PAYOUT', referenceType:'table_round', referenceId:roundReference}).session(session);
+        if (prior) {
+          if (prior.amount !== amount) throw new Error('Private table operation reference conflict.');
+          return wallet;
+        }
+      }
       wallet.usdBalance += amount;
       wallet.availableBalance += amount;
       await wallet.save({ session });
@@ -297,8 +321,8 @@ export class FinancialService {
         direction: 'credit',
         amount,
         balanceAfter: wallet.usdBalance,
-        referenceType: 'table',
-        referenceId: tableId,
+        referenceType: roundReference ? 'table_round' : 'table',
+        referenceId: roundReference ?? tableId,
         metadata,
       }, session);
   

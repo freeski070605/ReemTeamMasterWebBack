@@ -118,6 +118,11 @@ export class FinancialService {
 
     return mongoose.connection.transaction(async (session) => {
       const wallet = await getWalletByUserId(userId, session);
+      const prior = await LedgerEntry.findOne({userId, currency:'USD', eventType:'USD_CONTEST_ENTRY', referenceType:'contest', referenceId:contestId, status:'completed'}).session(session);
+      if (prior) {
+        if (prior.amount !== entryFee) throw new Error('Contest operation reference conflict.');
+        return wallet;
+      }
       if (wallet.usdBalance < entryFee) {
         throw new Error('Insufficient USD balance for contest entry.');
       }
@@ -153,6 +158,11 @@ export class FinancialService {
 
     return mongoose.connection.transaction(async (session) => {
       const wallet = await getWalletByUserId(userId, session);
+      const prior = await LedgerEntry.findOne({userId, currency:'USD', eventType:'USD_CONTEST_REFUND', referenceType:'contest', referenceId:contestId, status:'completed'}).session(session);
+      if (prior) {
+        if (prior.amount !== amount) throw new Error('Contest operation reference conflict.');
+        return wallet;
+      }
       wallet.usdBalance += amount;
       wallet.availableBalance += amount; // Compatibility mirror during transition.
       await wallet.save({ session });
@@ -184,6 +194,11 @@ export class FinancialService {
 
     return mongoose.connection.transaction(async (session) => {
       const wallet = await getWalletByUserId(userId, session);
+      const prior = await LedgerEntry.findOne({userId, currency:'USD', eventType:'USD_PAYOUT_CREDIT', referenceType:'contest', referenceId:contestId, status:'completed'}).session(session);
+      if (prior) {
+        if (prior.amount !== amount) throw new Error('Contest operation reference conflict.');
+        return wallet;
+      }
       wallet.usdBalance += amount;
       wallet.availableBalance += amount; // Compatibility mirror during transition.
       await wallet.save({ session });

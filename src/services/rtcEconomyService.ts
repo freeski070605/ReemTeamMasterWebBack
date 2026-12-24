@@ -220,6 +220,16 @@ export class RtcEconomyService {
 
     return mongoose.connection.transaction(async (session) => {
       const wallet = await getWalletByUserId(userId, session);
+      if (reference.referenceId && reference.referenceType) {
+        const prior = await LedgerEntry.findOne({
+          userId, currency: 'RTC', eventType: 'RTC_ANTE',
+          referenceType: reference.referenceType, referenceId: reference.referenceId,
+        }).session(session);
+        if (prior) {
+          if (prior.amount !== amount || prior.mode !== mode) throw new Error('RTC operation reference conflict.');
+          return wallet;
+        }
+      }
       if (wallet.rtcBalance < amount) {
         throw new Error('Insufficient RTC balance for ante.');
       }
@@ -270,6 +280,16 @@ export class RtcEconomyService {
 
     return mongoose.connection.transaction(async (session) => {
       const wallet = await getWalletByUserId(userId, session);
+      if (reference.referenceId && reference.referenceType) {
+        const prior = await LedgerEntry.findOne({
+          userId, currency: 'RTC', eventType: 'RTC_TOURNAMENT_ENTRY',
+          referenceType: reference.referenceType, referenceId: reference.referenceId,
+        }).session(session);
+        if (prior) {
+          if (prior.amount !== amount || prior.mode !== mode) throw new Error('RTC operation reference conflict.');
+          return wallet;
+        }
+      }
       if (wallet.rtcBalance < amount) {
         throw new Error('Insufficient RTC balance for tournament entry.');
       }
@@ -316,6 +336,16 @@ export class RtcEconomyService {
 
     return mongoose.connection.transaction(async (session) => {
       const wallet = await getWalletByUserId(userId, session);
+      if (reference.referenceId && reference.referenceType) {
+        const prior = await LedgerEntry.findOne({
+          userId, currency: 'RTC', eventType: 'RTC_PRIZE_CREDIT',
+          referenceType: reference.referenceType, referenceId: reference.referenceId,
+        }).session(session);
+        if (prior) {
+          if (prior.amount !== amount || prior.mode !== mode) throw new Error('RTC operation reference conflict.');
+          return wallet;
+        }
+      }
       wallet.rtcBalance += amount;
       await wallet.save({ session });
   
@@ -358,6 +388,16 @@ export class RtcEconomyService {
 
     return mongoose.connection.transaction(async (session) => {
       const wallet = await getWalletByUserId(userId, session);
+      if (options.referenceId && options.referenceType) {
+        const prior = await LedgerEntry.findOne({
+          userId, currency: 'RTC', eventType: 'RTC_BURN',
+          referenceType: options.referenceType, referenceId: options.referenceId,
+        }).session(session);
+        if (prior) {
+          if (prior.amount !== amount || prior.mode !== mode) throw new Error('RTC operation reference conflict.');
+          return wallet;
+        }
+      }
       if (options.applyBalanceDebit) {
         if (wallet.rtcBalance < amount) {
           throw new Error('Insufficient RTC balance to burn.');

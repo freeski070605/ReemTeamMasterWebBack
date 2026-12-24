@@ -1,4 +1,4 @@
-import { Types } from 'mongoose';
+import { Types, ClientSession } from 'mongoose';
 import LedgerEntry, {
   CurrencyCode,
   LedgerDirection,
@@ -26,7 +26,7 @@ const toObjectId = (value: string | Types.ObjectId): Types.ObjectId => {
   return value instanceof Types.ObjectId ? value : new Types.ObjectId(value);
 };
 
-export const logLedgerEntry = async (input: LedgerLogInput) => {
+export const logLedgerEntry = async (input: LedgerLogInput, session?: ClientSession) => {
   const entry = new LedgerEntry({
     userId: input.userId ? toObjectId(input.userId) : undefined,
     currency: input.currency,
@@ -42,7 +42,7 @@ export const logLedgerEntry = async (input: LedgerLogInput) => {
     occurredAt: input.occurredAt ?? new Date(),
   });
 
-  await entry.save();
+  await entry.save({ session });
   return entry;
 };
 

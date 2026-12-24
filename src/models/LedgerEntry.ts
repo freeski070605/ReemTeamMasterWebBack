@@ -133,6 +133,9 @@ ledgerEntrySchema.index({referenceType:1,referenceId:1}, {
   partialFilterExpression:{currency:'RTC',eventType:'RTC_PURCHASE',referenceType:'square_payment',referenceId:{$type:'string'}}
 });
 
+ledgerEntrySchema.index({ referenceId: 1 }, { name: 'unique_square_receipt', unique: true, partialFilterExpression: { referenceType: 'square_payment', referenceId: { $type: 'string' }, eventType: { $in: ['USD_DEPOSIT','RTC_PURCHASE'] } } });
+ledgerEntrySchema.index({ userId: 1, eventType: 1, referenceType: 1, referenceId: 1 }, { name: 'unique_round_wallet_operation', unique: true, partialFilterExpression: { referenceType: { $in: ['table_round','free_rtc_round_entry','free_rtc_penalty','free_rtc_round_result','rtc_mode_entry','rtc_tournament_round'] }, referenceId: { $type: 'string' } } });
+
 export type ILedgerEntry = InferSchemaType<typeof ledgerEntrySchema>;
 export type LedgerEntryDocument = HydratedDocument<ILedgerEntry>;
 

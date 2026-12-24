@@ -29,4 +29,6 @@ const transactionSchema = new Schema<ITransaction>({
   timestamps: true,
 });
 
+transactionSchema.index({ 'details.paymentId': 1 }, { unique: true, partialFilterExpression: { type: 'Deposit', status: 'Completed', 'details.paymentId': { $type: 'string' } } });
+
 export default model<ITransaction>('Transaction', transactionSchema);

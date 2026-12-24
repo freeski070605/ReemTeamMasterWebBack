@@ -435,16 +435,7 @@ const handleSquareWebhook = async (req: Request, res: Response) => {
       });
 
       // Keep legacy transaction history until ledger UI cutover is complete.
-      const transaction = new Transaction({
-        userId: userObjectId,
-        type: 'Deposit',
-        amount: amount,
-        status: 'Completed',
-        details: {
-          paymentId,
-        },
-      });
-      await transaction.save();
+      await Transaction.updateOne({ type: 'Deposit', status: 'Completed', 'details.paymentId': paymentId }, { $setOnInsert: { userId: userObjectId, type: 'Deposit', amount, currency: 'USD', status: 'Completed', details: { paymentId } } }, { upsert: true });
 
       console.log(`Wallet for user ${userIdFromMetadata} credited with ${amount} ${currency || ''}.`);
     } catch (dbError: unknown) { // Explicitly type dbError as unknown

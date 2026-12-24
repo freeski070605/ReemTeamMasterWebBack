@@ -56,6 +56,8 @@ const tournamentTicketSchema = new Schema({
 
 tournamentTicketSchema.index({ userId: 1, used: 1, expiresAt: 1 });
 
+tournamentTicketSchema.index({ issuedFromSessionId: 1 }, { unique: true, partialFilterExpression: { issuedFromSessionId: { $type: 'string' } } });
+
 export type ITournamentTicket = InferSchemaType<typeof tournamentTicketSchema>;
 export type TournamentTicketDocument = HydratedDocument<ITournamentTicket>;
 

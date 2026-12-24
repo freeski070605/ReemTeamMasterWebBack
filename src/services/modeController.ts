@@ -1,4 +1,5 @@
-import { Types } from 'mongoose';
+import mongoose, { Types } from 'mongoose';
+import { randomUUID } from 'node:crypto';
 import { redisClient } from '../config/redis';
 import { DEFAULT_GAME_MODE, GameMode } from '../domain/gameMode';
 import {
@@ -134,7 +135,11 @@ const createMatchRecord = async (
   }
 
   const handScores = gameState.handScores ?? {};
+  const roundReference = getRoundReference(gameState);
+  const existing = await Match.findOne({ settlementRoundId: roundReference });
+  if (existing) return existing;
   const match = new Match({
+    settlementRoundId: roundReference,
     tableId: gameState.tableId,
     players: gameState.players.map((player) => ({
       userId: player.userId,
@@ -236,6 +241,13 @@ const settleRtcSatelliteRound = async (gameState: IGameState, placements: IPlace
     return;
   }
 
+  await mongoose.connection.transaction(async (session) => {
+  const roundReference = getRoundReference(gameState);
+  const existing = await TournamentTicket.findOne({ issuedFromSessionId: roundReference }).session(session);
+  if (existing) {
+    if (String(existing.userId) !== winner.userId) throw new Error("Satellite winner conflict");
+    return;
+  }
   const ticket = new TournamentTicket({
     userId: toObjectId(winner.userId),
     contestType: 'USD_CONTEST_STANDARD',
@@ -247,7 +259,7 @@ const settleRtcSatelliteRound = async (gameState: IGameState, placements: IPlace
       roundEndedBy: gameState.roundEndedBy,
     },
   });
-  await ticket.save();
+  await ticket.save({ session });
 
   await logLedgerEntry({
     userId: winner.userId,
@@ -262,6 +274,7 @@ const settleRtcSatelliteRound = async (gameState: IGameState, placements: IPlace
       contestType: ticket.contestType,
       expiresAt: ticket.expiresAt,
     },
+  }, session);
   });
 };
 
@@ -459,7 +472,8 @@ export class ModeController {
 
     const settlementReference = getSettlementReference(finalizedState);
     const lockKey = `lock:round-settlement:${finalizedState.tableId}:${settlementReference}`;
-    const lockAcquired = await redisClient.set(lockKey, 'locked', { NX: true, EX: 20 });
+    const lockToken = randomUUID();
+    const lockAcquired = await redisClient.set(lockKey, lockToken, { NX: true, EX: 120 });
 
     if (!lockAcquired) {
       return {
@@ -527,7 +541,7 @@ export class ModeController {
         roundSettlementReference: settlementReference,
       };
     } finally {
-      await redisClient.del(lockKey);
+      await redisClient.eval("if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end", { keys: [lockKey], arguments: [lockToken] });
     }
   }
 }

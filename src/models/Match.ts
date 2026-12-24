@@ -29,6 +29,7 @@ const penaltySchema = new Schema({
 }, { _id: false });
 
 const matchSchema = new Schema({
+  settlementRoundId: { type: String },
   tableId: {
     type: Schema.Types.ObjectId,
     ref: 'Table',
@@ -88,6 +89,8 @@ const matchSchema = new Schema({
 }, {
   timestamps: true,
 });
+
+matchSchema.index({ settlementRoundId: 1 }, { unique: true, partialFilterExpression: { settlementRoundId: { $type: 'string' } } });
 
 export type IMatch = InferSchemaType<typeof matchSchema>;
 export type MatchDocument = HydratedDocument<IMatch>;

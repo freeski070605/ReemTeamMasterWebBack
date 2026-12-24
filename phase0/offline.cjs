@@ -21,11 +21,11 @@ const redisClient={eval(script,{keys:[k],arguments:[expected,next]}){
 let wallet,ledger=[],failLedger=false,saved
 let fixtureRoundId=0
 Object.assign(modules,{
- 'mongoose':{connection:{async transaction(fn){
+ 'mongoose':{default:{connection:{async transaction(fn){
    const before={...wallet}, beforeSaved=saved, beforeLedger=[...ledger]
    try{return await fn({})}catch(e){Object.assign(wallet,before);saved=beforeSaved;ledger=beforeLedger;throw e}
- }}},
- '../models/LedgerEntry':{findOne(query){return {session(){return ledger.find(e=>Object.keys(query).every(k=>e[k]===query[k]))}}}},
+ }}}},
+ '../models/LedgerEntry':{default:{findOne(query){return {session(){return ledger.find(e=>Object.keys(query).every(k=>e[k]===query[k]))}}}}},
  'node:crypto':{randomUUID:()=> 'fixture-round-'+(++fixtureRoundId)},
  '../config/redis':{redisClient},
  '../config/economy':{resolveStakeAmountForMode:()=>1},

@@ -25,7 +25,7 @@ const inMemory = {
 }
 let redisClient = inMemory
 const modules = {
-  'crypto':require('crypto'), 'dotenv':{config(){}}, 'jsonwebtoken':require('jsonwebtoken'),
+  'crypto':require('crypto'), 'node:crypto':require('node:crypto'), 'dotenv':{config(){}}, 'jsonwebtoken':require('jsonwebtoken'),
   'mongoose':{}, 'models/Contest':{}, 'models/Invite':{findOne:()=>null},
   'models/User':{findById:id=>query(users.find(u=>u._id===id))},
   'models/Table':{findById:id=>query(id===tableId?table:null)},

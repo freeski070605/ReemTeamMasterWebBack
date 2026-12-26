@@ -156,8 +156,24 @@ async function run(){
     await startMongo()
   }
   for(const file of ['constants/roles','utils/vip','domain/gameMode','utils/jwt','utils/playerSession','middleware/auth',
-    'game/deck','game/gameEngine','game/views','game/aiPlayer','sockets/access'])load(file)
-  if(!browser)routes()
+    'game/deck','game/gameEngine','game/views','game/aiPlayer','services/quickPlayService','sockets/access'])load(file)
+  if(!browser){
+    routes()
+    app.use('/api/tables',load('routes/tableRoutes').default)
+  }
+  const quick=modules['services/quickPlayService']
+  const crib=(id,count,extra={})=>({_id:id,stake:5,mode:'FREE_RTC_TABLE',status:'waiting',
+    currentPlayerCount:count,maxPlayers:4,...extra})
+  const candidates=[crib('b',3),crib('a',3),crib('c',2),crib('d',4),
+    crib('private',3,{isPrivate:true}),crib('crew',3,{crewId:'crew'}),
+    crib('contest',3,{mode:'USD_CONTEST'}),crib('tournament',3,{mode:'RTC_TOURNAMENT'}),
+    crib('satellite',3,{mode:'RTC_SATELLITE'}),crib('promo',3,{isPromo:true}),crib('empty',0)]
+  assert.deepEqual(quick.getQuickPlayCandidates(candidates).map(t=>t._id),['a','b','c','empty'])
+  assert.deepEqual(quick.getQuickPlayCandidates([...candidates].reverse()).map(t=>t._id),['a','b','c','empty'])
+  assert.equal(quick.pickQuickPlayTable([crib('low',1,{stake:1}),crib('high',3,{stake:50})]).table._id,'high')
+  assert.equal(quick.pickQuickPlayTable([crib('low',2,{stake:1}),crib('high',2,{stake:50})]).table._id,'low')
+  assert.equal(quick.pickQuickPlayTable([crib('low',2,{stake:1}),crib('high',2,{stake:50})],{beginnerMode:false}).table._id,'high')
+  console.log('PASS fill-first ranking, stable identity, beginner preference and restricted crib exclusion')
   const handlers=load('sockets/index')
   handlers.default(io)
   const game=modules['game/gameEngine']
@@ -179,6 +195,29 @@ async function run(){
     return stop(0)
   }
   await verifyRoutes(url)
+  if(!mongo) {
+    const model=modules['models/Table']
+    const preferred=crib('d'.repeat(24),3)
+    const fallback=crib('e'.repeat(24),2)
+    const checked=[]
+    model.find=q=>({select:()=>[preferred,fallback]})
+    model.findOne=q=>({select:()=>{
+      checked.push(q._id)
+      assert.equal(q.mode,'FREE_RTC_TABLE')
+      assert.deepEqual(q.isPrivate,{$ne:true})
+      assert.deepEqual(q.isPromo,{$ne:true})
+      return q._id===fallback._id?fallback:null
+    }})
+    const result=await fetch(url+'/api/tables/quick-seat',{method:'POST',
+      headers:{'content-type':'application/json'},body:JSON.stringify({mode:'FREE_RTC_TABLE'})})
+    assert.equal(result.status,200)
+    assert.equal((await result.json()).tableId,fallback._id)
+    assert.deepEqual(checked,[preferred._id,fallback._id])
+    delete model.find
+    delete model.findOne
+    console.log('PASS Quick Join HTTP recommendation falls back when preferred seat disappears')
+  }
+
   const connect=t=>client(url,{auth:{token:t},transports:['websocket'],reconnection:false,forceNew:true})
   const join=async i=>{
     const s=connect(token(i))
@@ -205,6 +244,55 @@ async function run(){
   await deny(outsider,'joinTable',{})
   await privacy(false)
   console.log('PASS missing and expired JWT, unauthorized recovery, forged join and private invite denial')
+  if(!mongo && !process.argv.includes('--redis')) {
+    const model=modules['models/Table']
+    const originalFindById=model.findById
+    const preferred=crib('d'.repeat(24),3,{players:[],__v:0})
+    const stale=crib('e'.repeat(24),2,{players:[],__v:0})
+    const fallback=crib('f'.repeat(24),2,{players:[],__v:0})
+    const reads=[]
+    model.find=()=>[preferred,stale,fallback]
+    model.findById=id=>{
+      reads.push(id)
+      if(id===preferred._id)return query(preferred)
+      if(id===stale._id)return query({...stale,currentPlayerCount:4})
+      if(id===fallback._id)return query({...fallback,currentPlayerCount:4})
+      return originalFindById(id)
+    }
+    const heldKey='lock:admission:'+preferred._id
+    redisClient.set(heldKey,'other-worker',{NX:true,EX:30})
+    const error=once(outsider,'gameError')
+    outsider.emit('joinTable',{tableId:preferred._id,quickJoin:true})
+    assert.equal((await error).message,'No open tables available right now.')
+    assert.deepEqual(reads,[preferred._id,stale._id,fallback._id])
+    assert.equal(redisClient.get(heldKey),'other-worker')
+    assert.equal(redisClient.get('lock:admission:'+stale._id),undefined)
+    assert.equal(redisClient.get('lock:admission:'+fallback._id),undefined)
+    Object.assign(fallback,{minPlayers:4,players:ids.slice(0,2).map((userId,seat)=>({userId,seat,isAI:false})),
+      save:async()=>{fallback.__v++}})
+    const unavailableFindById=model.findById
+    model.findById=id=>id===fallback._id?query(fallback):unavailableFindById(id)
+    redisClient.hSet=async()=>{}
+    redisClient.hGetAll=async()=>({})
+    modules['models/User'].find=()=>query(users)
+    const update=once(outsider,'tableUpdate')
+    outsider.emit('joinTable',{tableId:preferred._id,quickJoin:true})
+    const joined=await update
+    assert.equal(joined.table._id,fallback._id)
+    assert.equal(fallback.currentPlayerCount,3)
+    assert.equal(fallback.players.filter(p=>String(p.userId)===ids[2]).length,1)
+    assert.equal(preferred.currentPlayerCount,3)
+    assert.equal(redisClient.get(heldKey),'other-worker')
+    console.log('PASS Quick Join admits the player to the next eligible crib under its own lock')
+    delete redisClient.hSet
+    delete redisClient.hGetAll
+    delete modules['models/User'].find
+    memory.delete(heldKey)
+    model.findById=originalFindById
+    delete model.find
+    console.log('PASS Quick Join skips locked and newly full candidates without releasing another worker lock')
+  }
+
   const [[a,first],[b,second]]=await Promise.all([join(0),join(1)])
   assert(!first.players[1].hand && !second.players[0].hand)
   const move={tableId,source:'deck',expectedRevision:first.revision}

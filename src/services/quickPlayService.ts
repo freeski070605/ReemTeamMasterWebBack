@@ -13,6 +13,9 @@ export interface QuickPlayTableCandidate {
   mode?: GameMode | string;
   isPrivate?: boolean;
   isPromo?: boolean;
+  isCrew?: boolean;
+  crewId?: unknown;
+  activeContestId?: unknown;
   minPlayers?: number;
   maxPlayers: number;
   currentPlayerCount: number;
@@ -29,7 +32,9 @@ export interface QuickPlaySelection {
 }
 
 const getOpenSeats = (table: QuickPlayTableCandidate) =>
-  Math.max(0, Number(table.maxPlayers ?? 0) - Number(table.currentPlayerCount ?? 0));
+  Math.max(0, Number(table.maxPlayers ?? 0) - Math.max(
+    Number(table.currentPlayerCount ?? 0), table.players?.length ?? 0
+  ));
 
 const getAiCount = (table: QuickPlayTableCandidate) =>
   Array.isArray(table.players)
@@ -39,10 +44,13 @@ const getAiCount = (table: QuickPlayTableCandidate) =>
 const getHumanCount = (table: QuickPlayTableCandidate) =>
   Math.max(0, Number(table.currentPlayerCount ?? 0) - getAiCount(table));
 
-const isPublicCrib = (table: QuickPlayTableCandidate) =>
+export const isPublicCrib = (table: QuickPlayTableCandidate) =>
   !table.isPrivate &&
   !table.isPromo &&
-  (table.mode ?? GameMode.FREE_RTC_TABLE) !== GameMode.USD_CONTEST;
+  !table.isCrew &&
+  !table.crewId &&
+  !table.activeContestId &&
+  (table.mode ?? GameMode.FREE_RTC_TABLE) === GameMode.FREE_RTC_TABLE;
 
 export const isBeginnerFriendlyTable = (table: QuickPlayTableCandidate) =>
   isPublicCrib(table) && Number(table.stake ?? 0) <= 5;
@@ -129,25 +137,21 @@ export const getQuickPlayCandidates = (
   tables: QuickPlayTableCandidate[],
   options?: { beginnerMode?: boolean }
 ) =>
-  [...tables]
+  tables
     .filter((table) => isPublicCrib(table) && getOpenSeats(table) > 0)
     .sort((left, right) => {
-      const scoreDelta = scoreQuickPlayTable(right, options) - scoreQuickPlayTable(left, options);
-      if (scoreDelta !== 0) {
-        return scoreDelta;
+      const occupancyDelta = right.currentPlayerCount - left.currentPlayerCount;
+      if (occupancyDelta !== 0) {
+        return occupancyDelta;
       }
-
-      if (left.status !== right.status) {
-        return left.status === 'waiting' ? -1 : 1;
-      }
-
-      const leftHumanCount = getHumanCount(left);
-      const rightHumanCount = getHumanCount(right);
-      if (leftHumanCount !== rightHumanCount) {
-        return rightHumanCount - leftHumanCount;
-      }
-
-      return Number(left.stake ?? 0) - Number(right.stake ?? 0);
+      // Retain the stake preference within an equally occupied group.
+      const stakeDelta = options?.beginnerMode !== false
+        ? left.stake - right.stake
+        : Math.min(right.stake, 50) - Math.min(left.stake, 50);
+      if (stakeDelta !== 0) return stakeDelta;
+      const leftId = left._id.toString();
+      const rightId = right._id.toString();
+      return leftId < rightId ? -1 : leftId > rightId ? 1 : 0;
     });
 
 export const pickQuickPlayTable = (

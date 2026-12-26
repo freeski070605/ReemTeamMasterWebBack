@@ -24,6 +24,8 @@ import {
 } from '../config/frontend';
 
 import {
+  QuickPlayTableCandidate,
+  getQuickPlayCandidates,
   pickQuickPlayTable
 } from '../services/quickPlayService';
 
@@ -235,6 +237,23 @@ router.get(
   }
 );
 
+const quickPlayFields = 'name stake mode isPrivate isPromo isCrew crewId activeContestId minPlayers maxPlayers currentPlayerCount status players';
+
+const revalidateQuickPlayCandidates = async (
+  query: Record<string, unknown>,
+  candidates: QuickPlayTableCandidate[],
+  beginnerMode: boolean
+) => {
+  for (const candidate of candidates) {
+    const fresh = await Table.findOne({ ...query, _id: candidate._id }).select(quickPlayFields);
+    if (fresh) {
+      const selection = pickQuickPlayTable([fresh], { beginnerMode });
+      if (selection.table) return selection;
+    }
+  }
+  return pickQuickPlayTable([], { beginnerMode });
+};
+
 // ================================================================
 // QUICK PLAY
 //
@@ -275,35 +294,15 @@ router.post(
               }
             };
 
-      const tables =
-        await Table.find({
-          ...modeFilter,
-
-          isPrivate: {
-            $ne: true
-          },
-
-          isPromo: {
-            $ne: true
-          },
-
-          $expr: {
-            $lt: [
-              '$currentPlayerCount',
-              '$maxPlayers'
-            ]
-          }
-        }).select(
-          'name stake mode isPrivate isPromo minPlayers maxPlayers currentPlayerCount status players'
-        );
-
-      const selection =
-        pickQuickPlayTable(
-          tables,
-          {
-            beginnerMode
-          }
-        );
+      const query = {
+        ...modeFilter,
+        isPrivate: { $ne: true },
+        isPromo: { $ne: true },
+        $expr: { $lt: ['$currentPlayerCount', '$maxPlayers'] }
+      };
+      const tables = await Table.find(query).select(quickPlayFields);
+      const candidates = getQuickPlayCandidates(tables, { beginnerMode });
+      const selection = await revalidateQuickPlayCandidates(query, candidates, beginnerMode);
 
       if (
         !selection.table ||
@@ -337,7 +336,7 @@ router.post(
               .beginnerFriendly,
 
           availableOpenTables:
-            tables.length
+            candidates.length
         });
     } catch (error) {
       console.error(
@@ -443,30 +442,15 @@ router.post(
       // ONLY THIS DENOMINATION
       // ----------------------------------------------------------
 
-      const tables =
-        await Table.find({
-          mode:
-            GameMode.FREE_RTC_TABLE,
-
-          stake,
-
-          isPrivate: {
-            $ne: true
-          },
-
-          isPromo: {
-            $ne: true
-          },
-
-          $expr: {
-            $lt: [
-              '$currentPlayerCount',
-              '$maxPlayers'
-            ]
-          }
-        }).select(
-          'name stake mode isPrivate isPromo minPlayers maxPlayers currentPlayerCount status players'
-        );
+      const query = {
+        mode: GameMode.FREE_RTC_TABLE,
+        stake,
+        isPrivate: { $ne: true },
+        isPromo: { $ne: true },
+        $expr: { $lt: ['$currentPlayerCount', '$maxPlayers'] }
+      };
+      const tables = await Table.find(query).select(quickPlayFields);
+      const candidates = getQuickPlayCandidates(tables, { beginnerMode: false });
 
       if (tables.length === 0) {
         return res
@@ -484,15 +468,7 @@ router.post(
       //
       // This does NOT permit another denomination.
 
-      const selection =
-        pickQuickPlayTable(
-          tables,
-          {
-            beginnerMode:
-              false
-          }
-        );
-
+      const selection = await revalidateQuickPlayCandidates(query, candidates, false);
       if (
         !selection.table
       ) {
@@ -529,7 +505,7 @@ router.post(
             stake,
 
           availableOpenTables:
-            tables.length
+            candidates.length
         });
     } catch (error) {
       console.error(

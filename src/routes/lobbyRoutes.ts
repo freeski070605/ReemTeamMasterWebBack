@@ -51,7 +51,7 @@ router.get('/activation', authMiddleware, async (req: Request, res: Response) =>
     const userObjectId = new mongoose.Types.ObjectId(userId);
     const [tables, matchesPlayed, lastCompletedMatch, lastStartedEvent, onlinePlayers] = await Promise.all([
       Table.find({ isPrivate: { $ne: true }, isPromo: { $ne: true } })
-        .select('name stake mode isPrivate isPromo minPlayers maxPlayers currentPlayerCount status players')
+        .select('name stake mode isPrivate isPromo isCrew crewId activeContestId minPlayers maxPlayers currentPlayerCount status players')
         .lean(),
       Match.countDocuments({
         status: 'completed',

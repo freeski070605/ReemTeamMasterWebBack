@@ -21,6 +21,8 @@ import { resolveUserRole, roleAtLeast } from "../constants/roles";
 import { getAiAvatarUrl, getPromoAiProfile } from "../constants/promoAi";
 import { isVipActive } from "../utils/vip";
 
+import { getQuickPlayCandidates, isPublicCrib } from "../services/quickPlayService";
+
 import { authenticate, guard, publish, sendView, PlayerSocket as CustomSocket } from './access';
 
 // A worker whose lease expired must never delete its successor's lock.
@@ -1367,6 +1369,7 @@ const setupSocketHandlers = (io: Server) => {
       contestId,
       inviteCode,
       spectator,
+      quickJoin,
     }: {
       tableId: string;
       userId: string;
@@ -1375,8 +1378,9 @@ const setupSocketHandlers = (io: Server) => {
       contestId?: string;
       inviteCode?: string;
       spectator?: boolean;
+      quickJoin?: boolean;
     }) => {
-      const joinKey = `lock:admission:${tableId}`;
+      let joinKey = `lock:admission:${tableId}`;
       const owner = randomUUID();
       let acquired = false;
       try {
@@ -1384,6 +1388,39 @@ const setupSocketHandlers = (io: Server) => {
       let table = await Table.findById(tableId);
       if (!table) {
         return socket.emit("gameError", { message: "Table not found." });
+      }
+      // Quick Join callers permit fallback within the selected public denomination.
+      // Direct joins and reconnects retain their existing table identity.
+      if (quickJoin === true && !spectator && !contestId && !inviteCode &&
+          !table.players.some(p => !p.isAI && String(p.userId) === userId)) {
+        if (!isPublicCrib(table)) {
+          return socket.emit("gameError", { message: "No open tables available right now." });
+        }
+        const stake = table.stake;
+        const candidates = getQuickPlayCandidates(await Table.find({
+          stake,
+          isPrivate: { $ne: true },
+          isPromo: { $ne: true },
+          $expr: { $lt: ["$currentPlayerCount", "$maxPlayers"] },
+        }));
+        for (const candidate of candidates) {
+          const candidateId = candidate._id.toString();
+          const candidateKey = `lock:admission:${candidateId}`;
+          if (!await redisClient.set(candidateKey, owner, { NX: true, EX: 30 })) continue;
+          joinKey = candidateKey;
+          acquired = true;
+          const fresh = await Table.findById(candidateId);
+          if (fresh && fresh.stake === stake && getQuickPlayCandidates([fresh]).length) {
+            tableId = candidateId;
+            table = fresh;
+            break;
+          }
+          await release(joinKey, owner);
+          acquired = false;
+        }
+        if (!acquired) {
+          return socket.emit("gameError", { message: "No open tables available right now." });
+        }
       }
       const joiningUser = await User.findById(userId).select("role isAdmin vipStatus vipExpiresAt");
       if (!joiningUser) {
@@ -1487,7 +1524,7 @@ const setupSocketHandlers = (io: Server) => {
         }
       }
 
-      acquired = !!await redisClient.set(joinKey, owner, { NX: true, EX: 30 });
+      if (!acquired) acquired = !!await redisClient.set(joinKey, owner, { NX: true, EX: 30 });
       if (!acquired) return socket.emit("gameError", { message: "Table busy. Please retry." });
       const fresh = await Table.findById(tableId);
       if (!fresh || fresh.__v !== table.__v) return socket.emit("gameError", { message: "Table changed. Please retry." });

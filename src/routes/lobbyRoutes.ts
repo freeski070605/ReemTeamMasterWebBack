@@ -13,6 +13,8 @@ import {
   pickQuickPlayTable,
 } from '../services/quickPlayService';
 
+import { ensureWalletForUser } from '../services/walletProvisioningService';
+
 const router = Router();
 
 router.get('/summary', async (_req: Request, res: Response) => {
@@ -49,7 +51,7 @@ router.get('/activation', authMiddleware, async (req: Request, res: Response) =>
     }
 
     const userObjectId = new mongoose.Types.ObjectId(userId);
-    const [tables, matchesPlayed, lastCompletedMatch, lastStartedEvent, onlinePlayers] = await Promise.all([
+    const [tables, matchesPlayed, lastCompletedMatch, lastStartedEvent, onlinePlayers, wallet] = await Promise.all([
       Table.find({ isPrivate: { $ne: true }, isPromo: { $ne: true } })
         .select('name stake mode isPrivate isPromo isCrew crewId activeContestId minPlayers maxPlayers currentPlayerCount status players')
         .lean(),
@@ -72,6 +74,7 @@ router.get('/activation', authMiddleware, async (req: Request, res: Response) =>
         .select('createdAt')
         .lean(),
       PresenceService.getOnlineCount(),
+      ensureWalletForUser(userId),
     ]);
 
     const publicCribTables = tables.filter((table) => table.mode !== 'USD_CONTEST') as QuickPlayTableCandidate[];
@@ -80,8 +83,9 @@ router.get('/activation', authMiddleware, async (req: Request, res: Response) =>
       0
     );
     const beginnerMode = matchesPlayed === 0 && !lastStartedEvent;
-    const quickPlay = pickQuickPlayTable(publicCribTables, { beginnerMode });
-    const recommendedTables = getQuickPlayCandidates(publicCribTables, { beginnerMode })
+    const availableRtc = Number(wallet.rtcBalance ?? 0);
+    const quickPlay = pickQuickPlayTable(publicCribTables, { beginnerMode, availableRtc });
+    const recommendedTables = getQuickPlayCandidates(publicCribTables, { beginnerMode, availableRtc })
       .slice(0, 3)
       .map((table) => ({
         table,

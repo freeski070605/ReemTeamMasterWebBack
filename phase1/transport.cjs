@@ -24,16 +24,16 @@ const inMemory = {
   }
 }
 let redisClient = inMemory
+let availableRtc = 200000
 const modules = {
   'crypto':require('crypto'), 'node:crypto':require('node:crypto'), 'dotenv':{config(){}}, 'jsonwebtoken':require('jsonwebtoken'),
   'mongoose':{}, 'models/Contest':{}, 'models/Invite':{findOne:()=>null},
   'models/User':{findById:id=>query(users.find(u=>u._id===id))},
   'models/Table':{findById:id=>query(id===tableId?table:null)},
-  'config/economy':{resolveStakeAmountForMode:()=>0},
   'services/presenceService':{PresenceService:{markOnline(){},getOnlineCount:()=>2}},
   'services/recentPlayerService':{RecentPlayerService:{recordRecentPlayers(){}}},
   'services/contestService':{}, 'constants/promoAi':{}, 'utils/vip':{isVipActive:()=>true},
-  'services/walletProvisioningService':{ensureWalletForUser:()=>({rtcBalance:0})},
+  'services/walletProvisioningService':{ensureWalletForUser:()=>({rtcBalance:availableRtc})},
   'services/modeController':{ModeController:{settleRound:s=>({...s,roundSettlementStatus:'settled'})}}
 }
 function load(name) {
@@ -150,6 +150,7 @@ async function run(){
   modules['config/redis']={redisClient}
   load('constants/roles')
   load('domain/gameMode')
+  load('config/economy')
   if(mongo){
     assert(!browser && process.argv.includes('--redis'))
     Object.assign(users[2],{email:'fixture@example.invalid',passwordHash:require('bcryptjs').hashSync(loginPassword,4)})
@@ -160,6 +161,12 @@ async function run(){
   if(!browser){
     routes()
     app.use('/api/tables',load('routes/tableRoutes').default)
+    if (!mongo) {
+      const emptyQuery = { sort(){return this}, select(){return this}, lean(){return null} };
+      modules['models/Match']={countDocuments:()=>0,findOne:()=>emptyQuery};
+      modules['models/AnalyticsEvent']={findOne:()=>emptyQuery};
+      app.use('/api/lobby',load('routes/lobbyRoutes').default);
+    }
   }
   const quick=modules['services/quickPlayService']
   const crib=(id,count,extra={})=>({_id:id,stake:5,mode:'FREE_RTC_TABLE',status:'waiting',
@@ -173,6 +180,11 @@ async function run(){
   assert.equal(quick.pickQuickPlayTable([crib('low',1,{stake:1}),crib('high',3,{stake:50})]).table._id,'high')
   assert.equal(quick.pickQuickPlayTable([crib('low',2,{stake:1}),crib('high',2,{stake:50})]).table._id,'low')
   assert.equal(quick.pickQuickPlayTable([crib('low',2,{stake:1}),crib('high',2,{stake:50})],{beginnerMode:false}).table._id,'high')
+  const priced = [crib('low',1,{stake:1}),crib('high',3,{stake:5})]
+  assert.equal(quick.pickQuickPlayTable(priced,{availableRtc:3999}).table,null)
+  assert.equal(quick.pickQuickPlayTable(priced,{availableRtc:4000,beginnerMode:false}).table._id,'low')
+  assert.equal(quick.pickQuickPlayTable(priced,{availableRtc:20000}).table._id,'high')
+  console.log('PASS affordability before fill-first ranking, exact admission buffer, and minimum balance')
   console.log('PASS fill-first ranking, stable identity, beginner preference and restricted crib exclusion')
   const handlers=load('sockets/index')
   handlers.default(io)
@@ -199,6 +211,7 @@ async function run(){
     const model=modules['models/Table']
     const preferred=crib('d'.repeat(24),3)
     const fallback=crib('e'.repeat(24),2)
+    const cheaper=crib('a'.repeat(24),1,{stake:1})
     const checked=[]
     model.find=q=>({select:()=>[preferred,fallback]})
     model.findOne=q=>({select:()=>{
@@ -209,10 +222,40 @@ async function run(){
       return q._id===fallback._id?fallback:null
     }})
     const result=await fetch(url+'/api/tables/quick-seat',{method:'POST',
-      headers:{'content-type':'application/json'},body:JSON.stringify({mode:'FREE_RTC_TABLE'})})
+      headers:{'content-type':'application/json',authorization:'Bearer '+token(0)},body:JSON.stringify({mode:'FREE_RTC_TABLE'})})
     assert.equal(result.status,200)
     assert.equal((await result.json()).tableId,fallback._id)
     assert.deepEqual(checked,[preferred._id,fallback._id])
+    availableRtc=19999
+    const denied=await fetch(url+'/api/tables/quick-seat',{method:'POST',
+      headers:{'content-type':'application/json',authorization:'Bearer '+token(0)},body:JSON.stringify({mode:'FREE_RTC_TABLE'})})
+    assert.equal(denied.status,403)
+    assert.equal((await denied.json()).code,'INSUFFICIENT_RTC_BALANCE')
+    availableRtc=20000
+    const exact=await fetch(url+'/api/tables/quick-seat',{method:'POST',
+      headers:{'content-type':'application/json',authorization:'Bearer '+token(0)},body:JSON.stringify({mode:'FREE_RTC_TABLE'})})
+    assert.equal(exact.status,200)
+    model.find=()=>({select:()=>[preferred,cheaper]})
+    model.findOne=q=>({select:()=>q._id===cheaper._id?cheaper:null})
+    availableRtc=4000
+    const cheapResult=await fetch(url+'/api/tables/quick-seat',{method:'POST',
+      headers:{'content-type':'application/json',authorization:'Bearer '+token(0)},body:JSON.stringify({mode:'FREE_RTC_TABLE'})})
+    assert.equal(cheapResult.status,200)
+    assert.equal((await cheapResult.json()).tableId,cheaper._id)
+    model.find=()=>({select:()=>({lean:()=>[preferred,cheaper]})})
+    const activation=await fetch(url+'/api/lobby/activation',{headers:{authorization:'Bearer '+token(0)}})
+    assert.equal(activation.status,200)
+    const recommendations=await activation.json()
+    assert.equal(recommendations.quickPlay.table._id,cheaper._id)
+    assert.deepEqual(recommendations.recommendedTables.map(item=>item.table._id),[cheaper._id])
+    availableRtc=3999
+    const emptyActivation=await fetch(url+'/api/lobby/activation',{headers:{authorization:'Bearer '+token(0)}})
+    const emptyRecommendations=await emptyActivation.json()
+    assert.equal(emptyRecommendations.quickPlay,null)
+    assert.deepEqual(emptyRecommendations.recommendedTables,[])
+    availableRtc=200000
+    console.log('PASS HTTP insufficient balance, exact admission buffer and cheaper available crib')
+    console.log('PASS lobby initial and fallback recommendations contain only affordable rooms')
     delete model.find
     delete model.findOne
     console.log('PASS Quick Join HTTP recommendation falls back when preferred seat disappears')
@@ -259,6 +302,16 @@ async function run(){
       if(id===fallback._id)return query({...fallback,currentPlayerCount:4})
       return originalFindById(id)
     }
+    availableRtc=19999
+    const balanceError=once(outsider,'gameError')
+    outsider.emit('joinTable',{tableId:preferred._id,quickJoin:true})
+    assert.match((await balanceError).message,/Insufficient RTC balance/)
+    assert.deepEqual(reads,[preferred._id])
+    assert.equal(preferred.currentPlayerCount,3)
+    assert.equal(fallback.currentPlayerCount,2)
+    availableRtc=200000
+    reads.length=0
+    console.log('PASS changed balance blocks requested and fallback room before admission')
     const heldKey='lock:admission:'+preferred._id
     redisClient.set(heldKey,'other-worker',{NX:true,EX:30})
     const error=once(outsider,'gameError')
@@ -275,9 +328,42 @@ async function run(){
     redisClient.hSet=async()=>{}
     redisClient.hGetAll=async()=>({})
     modules['models/User'].find=()=>query(users)
-    const update=once(outsider,'tableUpdate')
+    const walletService=modules['services/walletProvisioningService']
+    const originalWallet=walletService.ensureWalletForUser
+    let walletReads=0
+    walletService.ensureWalletForUser=()=>({rtcBalance:++walletReads===1?20000:19999})
+    const admissionError=once(outsider,'gameError')
     outsider.emit('joinTable',{tableId:preferred._id,quickJoin:true})
+    assert.match((await admissionError).message,/Insufficient RTC balance/)
+    assert.equal(walletReads,2)
+    assert.equal(fallback.currentPlayerCount,2)
+    assert.equal(redisClient.get('lock:admission:'+fallback._id),undefined)
+    walletService.ensureWalletForUser=originalWallet
+    console.log('PASS balance revalidated under admission lock before any seating or ante')
+    const update=once(outsider,'tableUpdate')
+    const duplicate=connect(token(2))
+    await once(duplicate,'connect')
+    const duplicateError=once(duplicate,'gameError')
+    const userKey='lock:admission-user:'+ids[2]
+    let allowWalletRead, enteredWalletRead;
+    const firstWalletRead=new Promise(resolve=>{enteredWalletRead=resolve})
+    const pausedWallet=new Promise(resolve=>{allowWalletRead=resolve})
+    walletService.ensureWalletForUser=async()=>{
+      enteredWalletRead(); await pausedWallet; return originalWallet();
+    }
+    outsider.emit('joinTable',{tableId:preferred._id,quickJoin:true})
+    await firstWalletRead
+    const userLockOwner=redisClient.get(userKey)
+    assert.ok(userLockOwner)
+    duplicate.emit('joinTable',{tableId:fallback._id,quickJoin:true})
+    assert.match((await duplicateError).message,/Join already in progress/)
+    assert.equal(redisClient.get(userKey),userLockOwner)
+    assert.equal(fallback.currentPlayerCount,2)
+    allowWalletRead()
+    duplicate.disconnect()
     const joined=await update
+    walletService.ensureWalletForUser=originalWallet
+    console.log('PASS simultaneous same-player joins admit only one socket')
     assert.equal(joined.table._id,fallback._id)
     assert.equal(fallback.currentPlayerCount,3)
     assert.equal(fallback.players.filter(p=>String(p.userId)===ids[2]).length,1)

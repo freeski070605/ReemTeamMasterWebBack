@@ -26,16 +26,14 @@ import {
 import {
   QuickPlayTableCandidate,
   getQuickPlayCandidates,
-  pickQuickPlayTable
+  pickQuickPlayTable,
+  requiredAdmissionBalance,
+  INSUFFICIENT_RTC_MESSAGE
 } from '../services/quickPlayService';
 
 import {
   ensureWalletForUser
 } from '../services/walletProvisioningService';
-
-import {
-  resolveStakeAmountForMode
-} from '../config/economy';
 
 const PUBLIC_RTC_STAKE_OPTIONS =
   [1, 5, 10, 20, 50];
@@ -242,16 +240,17 @@ const quickPlayFields = 'name stake mode isPrivate isPromo isCrew crewId activeC
 const revalidateQuickPlayCandidates = async (
   query: Record<string, unknown>,
   candidates: QuickPlayTableCandidate[],
-  beginnerMode: boolean
+  beginnerMode: boolean,
+  availableRtc: number
 ) => {
   for (const candidate of candidates) {
     const fresh = await Table.findOne({ ...query, _id: candidate._id }).select(quickPlayFields);
     if (fresh) {
-      const selection = pickQuickPlayTable([fresh], { beginnerMode });
+      const selection = pickQuickPlayTable([fresh], { beginnerMode, availableRtc });
       if (selection.table) return selection;
     }
   }
-  return pickQuickPlayTable([], { beginnerMode });
+  return pickQuickPlayTable([], { beginnerMode, availableRtc });
 };
 
 // ================================================================
@@ -265,8 +264,13 @@ const revalidateQuickPlayCandidates = async (
 // POST /api/tables/quick-seat
 router.post(
   '/quick-seat',
+  authMiddleware,
   async (req, res) => {
     try {
+      const userId = req.user?.id;
+      if (!userId) return res.status(401).json({ message: 'Unauthorized' });
+      const wallet = await ensureWalletForUser(userId);
+      const availableRtc = Number(wallet.rtcBalance ?? 0);
       const requestedMode =
         typeof req.body?.mode ===
         'string'
@@ -301,13 +305,22 @@ router.post(
         $expr: { $lt: ['$currentPlayerCount', '$maxPlayers'] }
       };
       const tables = await Table.find(query).select(quickPlayFields);
-      const candidates = getQuickPlayCandidates(tables, { beginnerMode });
-      const selection = await revalidateQuickPlayCandidates(query, candidates, beginnerMode);
+      const candidates = getQuickPlayCandidates(tables, { beginnerMode, availableRtc });
+      if (!candidates.length && getQuickPlayCandidates(tables).length) {
+        return res.status(403).json({ code: 'INSUFFICIENT_RTC_BALANCE', message: INSUFFICIENT_RTC_MESSAGE });
+      }
+      const selection = await revalidateQuickPlayCandidates(query, candidates, beginnerMode, availableRtc);
 
       if (
         !selection.table ||
         !selection.reason
       ) {
+        // The affordable candidates may have filled while the recommendation was being checked.
+        const currentTables = await Table.find(query).select(quickPlayFields);
+        if (getQuickPlayCandidates(currentTables).length &&
+            !getQuickPlayCandidates(currentTables, { beginnerMode, availableRtc }).length) {
+          return res.status(403).json({ code: 'INSUFFICIENT_RTC_BALANCE', message: INSUFFICIENT_RTC_MESSAGE });
+        }
         return res
           .status(404)
           .json({
@@ -408,14 +421,7 @@ router.post(
           userId
         );
 
-      const stakeAmount =
-        resolveStakeAmountForMode(
-          stake,
-          GameMode.FREE_RTC_TABLE
-        );
-
-      const requiredRtc =
-        stakeAmount * 4;
+      const requiredRtc = requiredAdmissionBalance(stake, GameMode.FREE_RTC_TABLE);
 
       const availableRtc =
         Number(
@@ -450,7 +456,7 @@ router.post(
         $expr: { $lt: ['$currentPlayerCount', '$maxPlayers'] }
       };
       const tables = await Table.find(query).select(quickPlayFields);
-      const candidates = getQuickPlayCandidates(tables, { beginnerMode: false });
+      const candidates = getQuickPlayCandidates(tables, { beginnerMode: false, availableRtc });
 
       if (tables.length === 0) {
         return res
@@ -468,7 +474,7 @@ router.post(
       //
       // This does NOT permit another denomination.
 
-      const selection = await revalidateQuickPlayCandidates(query, candidates, false);
+      const selection = await revalidateQuickPlayCandidates(query, candidates, false, availableRtc);
       if (
         !selection.table
       ) {

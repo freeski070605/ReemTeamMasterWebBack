@@ -7,7 +7,6 @@ import Table, { TableDocument } from "../models/Table"; // Import TableDocument
 import Contest, { ContestDocument } from "../models/Contest";
 import User from "../models/User";
 import { Card } from "../game/deck";
-import { resolveStakeAmountForMode } from "../config/economy";
 import { redisClient } from "../config/redis"; // Import redisClient
 import mongoose from "mongoose";
 import { GameMode } from "../domain/gameMode";
@@ -21,7 +20,7 @@ import { resolveUserRole, roleAtLeast } from "../constants/roles";
 import { getAiAvatarUrl, getPromoAiProfile } from "../constants/promoAi";
 import { isVipActive } from "../utils/vip";
 
-import { getQuickPlayCandidates, isPublicCrib } from "../services/quickPlayService";
+import { getQuickPlayCandidates, isPublicCrib, requiredAdmissionBalance, isAffordableCrib, INSUFFICIENT_RTC_MESSAGE } from "../services/quickPlayService";
 
 import { authenticate, guard, publish, sendView, PlayerSocket as CustomSocket } from './access';
 
@@ -1383,7 +1382,11 @@ const setupSocketHandlers = (io: Server) => {
       let joinKey = `lock:admission:${tableId}`;
       const owner = randomUUID();
       let acquired = false;
+      const userJoinKey = `lock:admission-user:${userId}`;
+      let userAcquired = false;
       try {
+      userAcquired = !!await redisClient.set(userJoinKey, owner, { NX: true, EX: 30 });
+      if (!userAcquired) return socket.emit("gameError", { message: "Join already in progress. Please retry." });
       console.log(`[JOIN] User ${username} (${userId}) attempting to join table ${tableId}`);
       let table = await Table.findById(tableId);
       if (!table) {
@@ -1397,12 +1400,17 @@ const setupSocketHandlers = (io: Server) => {
           return socket.emit("gameError", { message: "No open tables available right now." });
         }
         const stake = table.stake;
+        const wallet = await ensureWalletForUser(userId);
+        const availableRtc = Number(wallet.rtcBalance ?? 0);
+        if (!isAffordableCrib(table, availableRtc)) {
+          return socket.emit("gameError", { message: INSUFFICIENT_RTC_MESSAGE });
+        }
         const candidates = getQuickPlayCandidates(await Table.find({
           stake,
           isPrivate: { $ne: true },
           isPromo: { $ne: true },
           $expr: { $lt: ["$currentPlayerCount", "$maxPlayers"] },
-        }));
+        }), { availableRtc });
         for (const candidate of candidates) {
           const candidateId = candidate._id.toString();
           const candidateKey = `lock:admission:${candidateId}`;
@@ -1410,7 +1418,7 @@ const setupSocketHandlers = (io: Server) => {
           joinKey = candidateKey;
           acquired = true;
           const fresh = await Table.findById(candidateId);
-          if (fresh && fresh.stake === stake && getQuickPlayCandidates([fresh]).length) {
+          if (fresh && fresh.stake === stake && getQuickPlayCandidates([fresh], { availableRtc }).length) {
             tableId = candidateId;
             table = fresh;
             break;
@@ -1574,8 +1582,7 @@ const setupSocketHandlers = (io: Server) => {
       // Validate player's balance for new joins only (USD contest joins are validated via ContestService).
       if (tableMode !== GameMode.USD_CONTEST) {
         const wallet = await ensureWalletForUser(userId);
-        const resolvedStakeAmount = resolveStakeAmountForMode(table.stake, tableMode);
-        const requiredEntryBuffer = isContinuousMode(tableMode) ? resolvedStakeAmount * 4 : resolvedStakeAmount;
+        const requiredEntryBuffer = requiredAdmissionBalance(table.stake, tableMode);
         const availableForMode = resolveBalanceForMode(wallet, tableMode);
         if (availableForMode < requiredEntryBuffer) {
           return socket.emit("gameError", {
@@ -1799,7 +1806,11 @@ const setupSocketHandlers = (io: Server) => {
         socket.emit("gameError", { message: "Join unavailable. Please reconnect." });
       } finally {
         socket.data.joining = false;
-        if (acquired) await release(joinKey, owner);
+        try {
+          if (acquired) await release(joinKey, owner);
+        } finally {
+          if (userAcquired) await release(userJoinKey, owner);
+        }
       }
     });
 

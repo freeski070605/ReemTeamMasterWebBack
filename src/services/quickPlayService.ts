@@ -1,4 +1,20 @@
 import { GameMode } from '../domain/gameMode';
+import { resolveStakeAmountForMode } from '../config/economy';
+
+export const requiredAdmissionBalance = (stake: number, mode?: GameMode): number =>
+  resolveStakeAmountForMode(stake, mode) * (
+    mode === undefined || mode === GameMode.FREE_RTC_TABLE || mode === GameMode.PRIVATE_USD_TABLE ? 4 : 1
+  );
+
+export const INSUFFICIENT_RTC_MESSAGE = 'Insufficient RTC balance to join an available crib.';
+
+interface QuickPlayOptions {
+  beginnerMode?: boolean;
+  availableRtc?: number;
+}
+
+export const isAffordableCrib = (table: QuickPlayTableCandidate, availableRtc: number) =>
+  availableRtc >= requiredAdmissionBalance(table.stake, GameMode.FREE_RTC_TABLE);
 
 export type QuickPlayReason =
   | 'ready_to_start'
@@ -135,10 +151,11 @@ export const scoreQuickPlayTable = (
 
 export const getQuickPlayCandidates = (
   tables: QuickPlayTableCandidate[],
-  options?: { beginnerMode?: boolean }
+  options?: QuickPlayOptions
 ) =>
   tables
-    .filter((table) => isPublicCrib(table) && getOpenSeats(table) > 0)
+    .filter((table) => isPublicCrib(table) && getOpenSeats(table) > 0 &&
+      (options?.availableRtc === undefined || isAffordableCrib(table, options.availableRtc)))
     .sort((left, right) => {
       const occupancyDelta = right.currentPlayerCount - left.currentPlayerCount;
       if (occupancyDelta !== 0) {
@@ -156,7 +173,7 @@ export const getQuickPlayCandidates = (
 
 export const pickQuickPlayTable = (
   tables: QuickPlayTableCandidate[],
-  options?: { beginnerMode?: boolean }
+  options?: QuickPlayOptions
 ): QuickPlaySelection => {
   const candidate = getQuickPlayCandidates(tables, options)[0] ?? null;
   return {

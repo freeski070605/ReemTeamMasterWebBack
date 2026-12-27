@@ -14,6 +14,8 @@ import {
 } from '../services/quickPlayService';
 
 import { ensureWalletForUser } from '../services/walletProvisioningService';
+import { resolveBalanceForMode } from '../services/seatAdmissionService';
+import { GameMode } from '../domain/gameMode';
 
 const router = Router();
 
@@ -83,7 +85,7 @@ router.get('/activation', authMiddleware, async (req: Request, res: Response) =>
       0
     );
     const beginnerMode = matchesPlayed === 0 && !lastStartedEvent;
-    const availableRtc = Number(wallet.rtcBalance ?? 0);
+    const availableRtc = resolveBalanceForMode(wallet, GameMode.FREE_RTC_TABLE);
     const quickPlay = pickQuickPlayTable(publicCribTables, { beginnerMode, availableRtc });
     const recommendedTables = getQuickPlayCandidates(publicCribTables, { beginnerMode, availableRtc })
       .slice(0, 3)

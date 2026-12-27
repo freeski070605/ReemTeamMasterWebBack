@@ -27,9 +27,9 @@ import {
   QuickPlayTableCandidate,
   getQuickPlayCandidates,
   pickQuickPlayTable,
-  requiredAdmissionBalance,
   INSUFFICIENT_RTC_MESSAGE
 } from '../services/quickPlayService';
+import { hasAdmissionBalance, requiredAdmissionBalance, resolveBalanceForMode } from '../services/seatAdmissionService';
 
 import {
   ensureWalletForUser
@@ -270,7 +270,7 @@ router.post(
       const userId = req.user?.id;
       if (!userId) return res.status(401).json({ message: 'Unauthorized' });
       const wallet = await ensureWalletForUser(userId);
-      const availableRtc = Number(wallet.rtcBalance ?? 0);
+      const availableRtc = resolveBalanceForMode(wallet, GameMode.FREE_RTC_TABLE);
       const requestedMode =
         typeof req.body?.mode ===
         'string'
@@ -423,15 +423,9 @@ router.post(
 
       const requiredRtc = requiredAdmissionBalance(stake, GameMode.FREE_RTC_TABLE);
 
-      const availableRtc =
-        Number(
-          wallet.rtcBalance ?? 0
-        );
+      const availableRtc = resolveBalanceForMode(wallet, GameMode.FREE_RTC_TABLE);
 
-      if (
-        availableRtc <
-        requiredRtc
-      ) {
+      if (!hasAdmissionBalance(stake, GameMode.FREE_RTC_TABLE, availableRtc)) {
         return res
           .status(403)
           .json({

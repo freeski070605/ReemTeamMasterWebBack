@@ -1,10 +1,5 @@
 import { GameMode } from '../domain/gameMode';
-import { resolveStakeAmountForMode } from '../config/economy';
-
-export const requiredAdmissionBalance = (stake: number, mode?: GameMode): number =>
-  resolveStakeAmountForMode(stake, mode) * (
-    mode === undefined || mode === GameMode.FREE_RTC_TABLE || mode === GameMode.PRIVATE_USD_TABLE ? 4 : 1
-  );
+import { hasAdmissionBalance } from './seatAdmissionService';
 
 export const INSUFFICIENT_RTC_MESSAGE = 'Insufficient RTC balance to join an available crib.';
 
@@ -14,7 +9,7 @@ interface QuickPlayOptions {
 }
 
 export const isAffordableCrib = (table: QuickPlayTableCandidate, availableRtc: number) =>
-  availableRtc >= requiredAdmissionBalance(table.stake, GameMode.FREE_RTC_TABLE);
+  hasAdmissionBalance(table.stake, GameMode.FREE_RTC_TABLE, availableRtc);
 
 export type QuickPlayReason =
   | 'ready_to_start'

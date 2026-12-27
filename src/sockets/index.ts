@@ -20,7 +20,8 @@ import { resolveUserRole, roleAtLeast } from "../constants/roles";
 import { getAiAvatarUrl, getPromoAiProfile } from "../constants/promoAi";
 import { isVipActive } from "../utils/vip";
 
-import { getQuickPlayCandidates, isPublicCrib, requiredAdmissionBalance, isAffordableCrib, INSUFFICIENT_RTC_MESSAGE } from "../services/quickPlayService";
+import { getQuickPlayCandidates, isPublicCrib, isAffordableCrib, INSUFFICIENT_RTC_MESSAGE } from "../services/quickPlayService";
+import { hasAdmissionBalance, resolveBalanceForMode } from "../services/seatAdmissionService";
 
 import { authenticate, guard, publish, sendView, PlayerSocket as CustomSocket } from './access';
 
@@ -126,14 +127,6 @@ const resolveTurnExpiresAt = (gameState: IGameState): number => {
   }
   const startTime = gameState.turnStartTime ?? Date.now();
   return startTime + durationMs;
-};
-
-const resolveBalanceForMode = (wallet: any | null, mode?: GameMode): number => {
-  if (!wallet) return 0;
-  if (mode === GameMode.USD_CONTEST || mode === GameMode.PRIVATE_USD_TABLE) {
-    return wallet.usdBalance ?? wallet.availableBalance ?? 0;
-  }
-  return wallet.rtcBalance ?? 0;
 };
 
 const isContinuousMode = (mode?: GameMode): boolean => {
@@ -1401,7 +1394,7 @@ const setupSocketHandlers = (io: Server) => {
         }
         const stake = table.stake;
         const wallet = await ensureWalletForUser(userId);
-        const availableRtc = Number(wallet.rtcBalance ?? 0);
+        const availableRtc = resolveBalanceForMode(wallet, GameMode.FREE_RTC_TABLE);
         if (!isAffordableCrib(table, availableRtc)) {
           return socket.emit("gameError", { message: INSUFFICIENT_RTC_MESSAGE });
         }
@@ -1582,9 +1575,8 @@ const setupSocketHandlers = (io: Server) => {
       // Validate player's balance for new joins only (USD contest joins are validated via ContestService).
       if (tableMode !== GameMode.USD_CONTEST) {
         const wallet = await ensureWalletForUser(userId);
-        const requiredEntryBuffer = requiredAdmissionBalance(table.stake, tableMode);
         const availableForMode = resolveBalanceForMode(wallet, tableMode);
-        if (availableForMode < requiredEntryBuffer) {
+        if (!hasAdmissionBalance(table.stake, tableMode, availableForMode)) {
           return socket.emit("gameError", {
             message: tableMode === GameMode.PRIVATE_USD_TABLE
               ? "Insufficient USD balance to join this table."

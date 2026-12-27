@@ -33,7 +33,7 @@ const modules = {
   'services/presenceService':{PresenceService:{markOnline(){},getOnlineCount:()=>2}},
   'services/recentPlayerService':{RecentPlayerService:{recordRecentPlayers(){}}},
   'services/contestService':{}, 'constants/promoAi':{}, 'utils/vip':{isVipActive:()=>true},
-  'services/walletProvisioningService':{ensureWalletForUser:()=>({rtcBalance:availableRtc})},
+  'services/walletProvisioningService':{ensureWalletForUser:()=>({rtcBalance:availableRtc,usdBalance:1000000,availableBalance:1000000})},
   'services/modeController':{ModeController:{settleRound:s=>({...s,roundSettlementStatus:'settled'})}}
 }
 function load(name) {
@@ -157,7 +157,7 @@ async function run(){
     await startMongo()
   }
   for(const file of ['constants/roles','utils/vip','domain/gameMode','utils/jwt','utils/playerSession','middleware/auth',
-    'game/deck','game/gameEngine','game/views','game/aiPlayer','services/quickPlayService','sockets/access'])load(file)
+    'game/deck','game/gameEngine','game/views','game/aiPlayer','services/seatAdmissionService','services/quickPlayService','sockets/access'])load(file)
   if(!browser){
     routes()
     app.use('/api/tables',load('routes/tableRoutes').default)
@@ -169,6 +169,14 @@ async function run(){
     }
   }
   const quick=modules['services/quickPlayService']
+  const admission=modules['services/seatAdmissionService']
+  const {GameMode}=modules['domain/gameMode']
+  assert.equal(admission.requiredAdmissionBalance(5,GameMode.FREE_RTC_TABLE),20000)
+  assert.equal(admission.requiredAdmissionBalance(5),20000)
+  assert.equal(admission.requiredAdmissionBalance(5,GameMode.PRIVATE_USD_TABLE),20)
+  assert.equal(admission.requiredAdmissionBalance(5,GameMode.RTC_TOURNAMENT),5000)
+  assert.equal(admission.requiredAdmissionBalance(5,GameMode.RTC_SATELLITE),5000)
+  assert.equal(admission.resolveBalanceForMode({rtcBalance:3999,availableBalance:1000000,usdBalance:1000000},GameMode.FREE_RTC_TABLE),3999)
   const crib=(id,count,extra={})=>({_id:id,stake:5,mode:'FREE_RTC_TABLE',status:'waiting',
     currentPlayerCount:count,maxPlayers:4,...extra})
   const candidates=[crib('b',3),crib('a',3),crib('c',2),crib('d',4),
@@ -309,6 +317,11 @@ async function run(){
     assert.deepEqual(reads,[preferred._id])
     assert.equal(preferred.currentPlayerCount,3)
     assert.equal(fallback.currentPlayerCount,2)
+    const directError=once(outsider,'gameError')
+    outsider.emit('joinTable',{tableId:preferred._id})
+    assert.equal((await directError).message,'Insufficient RTC balance to join this table.')
+    assert.equal(preferred.currentPlayerCount,3)
+    assert.equal(fallback.currentPlayerCount,2)
     availableRtc=200000
     reads.length=0
     console.log('PASS changed balance blocks requested and fallback room before admission')
@@ -340,6 +353,17 @@ async function run(){
     assert.equal(redisClient.get('lock:admission:'+fallback._id),undefined)
     walletService.ensureWalletForUser=originalWallet
     console.log('PASS balance revalidated under admission lock before any seating or ante')
+    availableRtc=20000
+    const expensive=crib('9'.repeat(24),3,{stake:10})
+    model.find=filter=>filter.stake===undefined
+      ? {select:()=>[expensive,preferred,stale,fallback]}
+      : [preferred,stale,fallback]
+    model.findOne=q=>({select:()=>q._id===preferred._id?preferred:null})
+    const recommendation=await fetch(url+'/api/tables/quick-seat',{method:'POST',
+      headers:{'content-type':'application/json',authorization:'Bearer '+token(2)},body:JSON.stringify({mode:'FREE_RTC_TABLE'})})
+    assert.equal(recommendation.status,200)
+    const selected=await recommendation.json()
+    assert.equal(selected.tableId,preferred._id)
     const update=once(outsider,'tableUpdate')
     const duplicate=connect(token(2))
     await once(duplicate,'connect')
@@ -351,7 +375,7 @@ async function run(){
     walletService.ensureWalletForUser=async()=>{
       enteredWalletRead(); await pausedWallet; return originalWallet();
     }
-    outsider.emit('joinTable',{tableId:preferred._id,quickJoin:true})
+    outsider.emit('joinTable',{tableId:selected.tableId,quickJoin:true})
     await firstWalletRead
     const userLockOwner=redisClient.get(userKey)
     assert.ok(userLockOwner)
@@ -367,6 +391,8 @@ async function run(){
     assert.equal(joined.table._id,fallback._id)
     assert.equal(fallback.currentPlayerCount,3)
     assert.equal(fallback.players.filter(p=>String(p.userId)===ids[2]).length,1)
+    assert.equal(fallback.players.find(p=>String(p.userId)===ids[2]).seat,2)
+    assert.equal(fallback.__v,1)
     assert.equal(preferred.currentPlayerCount,3)
     assert.equal(redisClient.get(heldKey),'other-worker')
     console.log('PASS Quick Join admits the player to the next eligible crib under its own lock')
@@ -376,6 +402,8 @@ async function run(){
     memory.delete(heldKey)
     model.findById=originalFindById
     delete model.find
+    delete model.findOne
+    availableRtc=200000
     console.log('PASS Quick Join skips locked and newly full candidates without releasing another worker lock')
   }
 

@@ -5,11 +5,11 @@ export const INSUFFICIENT_RTC_MESSAGE = 'Insufficient RTC balance to join an ava
 
 interface QuickPlayOptions {
   beginnerMode?: boolean;
-  availableRtc?: number;
+  availableRtc: number;
 }
 
 export const isAffordableCrib = (table: QuickPlayTableCandidate, availableRtc: number) =>
-  hasAdmissionBalance(table.stake, GameMode.FREE_RTC_TABLE, availableRtc);
+  Number.isFinite(availableRtc) && hasAdmissionBalance(table.stake, GameMode.FREE_RTC_TABLE, availableRtc);
 
 export type QuickPlayReason =
   | 'ready_to_start'
@@ -144,13 +144,15 @@ export const scoreQuickPlayTable = (
   return score;
 };
 
+export const getOpenQuickPlayTables = (tables: QuickPlayTableCandidate[]) =>
+  tables.filter((table) => isPublicCrib(table) && getOpenSeats(table) > 0);
+
 export const getQuickPlayCandidates = (
   tables: QuickPlayTableCandidate[],
-  options?: QuickPlayOptions
+  options: QuickPlayOptions
 ) =>
-  tables
-    .filter((table) => isPublicCrib(table) && getOpenSeats(table) > 0 &&
-      (options?.availableRtc === undefined || isAffordableCrib(table, options.availableRtc)))
+  getOpenQuickPlayTables(tables)
+    .filter((table) => isAffordableCrib(table, options?.availableRtc ?? NaN))
     .sort((left, right) => {
       const occupancyDelta = right.currentPlayerCount - left.currentPlayerCount;
       if (occupancyDelta !== 0) {
@@ -168,7 +170,7 @@ export const getQuickPlayCandidates = (
 
 export const pickQuickPlayTable = (
   tables: QuickPlayTableCandidate[],
-  options?: QuickPlayOptions
+  options: QuickPlayOptions
 ): QuickPlaySelection => {
   const candidate = getQuickPlayCandidates(tables, options)[0] ?? null;
   return {

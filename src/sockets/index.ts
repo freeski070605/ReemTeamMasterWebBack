@@ -20,7 +20,7 @@ import { resolveUserRole, roleAtLeast } from "../constants/roles";
 import { getAiAvatarUrl, getPromoAiProfile } from "../constants/promoAi";
 import { isVipActive } from "../utils/vip";
 
-import { getQuickPlayCandidates, isPublicCrib, isAffordableCrib, INSUFFICIENT_RTC_MESSAGE } from "../services/quickPlayService";
+import { getQuickPlayCandidates, getOpenQuickPlayTables, isPublicCrib, INSUFFICIENT_RTC_MESSAGE } from "../services/quickPlayService";
 import { hasAdmissionBalance, resolveBalanceForMode } from "../services/seatAdmissionService";
 
 import { authenticate, guard, publish, sendView, PlayerSocket as CustomSocket } from './access';
@@ -1382,46 +1382,9 @@ const setupSocketHandlers = (io: Server) => {
       if (!userAcquired) return socket.emit("gameError", { message: "Join already in progress. Please retry." });
       console.log(`[JOIN] User ${username} (${userId}) attempting to join table ${tableId}`);
       let table = await Table.findById(tableId);
-      if (!table) {
-        return socket.emit("gameError", { message: "Table not found." });
-      }
-      // Quick Join callers permit fallback within the selected public denomination.
-      // Direct joins and reconnects retain their existing table identity.
-      if (quickJoin === true && !spectator && !contestId && !inviteCode &&
-          !table.players.some(p => !p.isAI && String(p.userId) === userId)) {
-        if (!isPublicCrib(table)) {
-          return socket.emit("gameError", { message: "No open tables available right now." });
-        }
-        const stake = table.stake;
-        const wallet = await ensureWalletForUser(userId);
-        const availableRtc = resolveBalanceForMode(wallet, GameMode.FREE_RTC_TABLE);
-        if (!isAffordableCrib(table, availableRtc)) {
-          return socket.emit("gameError", { message: INSUFFICIENT_RTC_MESSAGE });
-        }
-        const candidates = getQuickPlayCandidates(await Table.find({
-          stake,
-          isPrivate: { $ne: true },
-          isPromo: { $ne: true },
-          $expr: { $lt: ["$currentPlayerCount", "$maxPlayers"] },
-        }), { availableRtc });
-        for (const candidate of candidates) {
-          const candidateId = candidate._id.toString();
-          const candidateKey = `lock:admission:${candidateId}`;
-          if (!await redisClient.set(candidateKey, owner, { NX: true, EX: 30 })) continue;
-          joinKey = candidateKey;
-          acquired = true;
-          const fresh = await Table.findById(candidateId);
-          if (fresh && fresh.stake === stake && getQuickPlayCandidates([fresh], { availableRtc }).length) {
-            tableId = candidateId;
-            table = fresh;
-            break;
-          }
-          await release(joinKey, owner);
-          acquired = false;
-        }
-        if (!acquired) {
-          return socket.emit("gameError", { message: "No open tables available right now." });
-        }
+      const automaticJoin = quickJoin === true && !spectator && !contestId && !inviteCode;
+      if (automaticJoin && table && !isPublicCrib(table)) {
+        return socket.emit("gameError", { message: "No open tables available right now." });
       }
       const joiningUser = await User.findById(userId).select("role isAdmin vipStatus vipExpiresAt");
       if (!joiningUser) {
@@ -1430,6 +1393,53 @@ const setupSocketHandlers = (io: Server) => {
       const joiningUserRole = resolveUserRole(joiningUser.role, !!joiningUser.isAdmin);
       const hasPrivateVipBypass = roleAtLeast(joiningUserRole, "admin");
       const joiningUserIsVip = isVipActive(joiningUser.vipStatus, joiningUser.vipExpiresAt);
+      let selectedAutomatically = false;
+      if (automaticJoin && !table?.players.some(p => !p.isAI && String(p.userId) === userId)) {
+        const wallet = await ensureWalletForUser(userId);
+        const availableRtc = resolveBalanceForMode(wallet, GameMode.FREE_RTC_TABLE);
+        const openTables = getOpenQuickPlayTables(await Table.find({
+          isPrivate: { $ne: true },
+          isPromo: { $ne: true },
+          $expr: { $lt: ["$currentPlayerCount", "$maxPlayers"] },
+        }));
+        const candidates = getQuickPlayCandidates(openTables, { availableRtc });
+        let insufficientRtc = openTables.length > 0 && candidates.length === 0;
+        for (const candidate of candidates) {
+          const candidateId = candidate._id.toString();
+          const candidateKey = `lock:admission:${candidateId}`;
+          if (!await redisClient.set(candidateKey, owner, { NX: true, EX: 30 })) continue;
+          joinKey = candidateKey;
+          acquired = true;
+          const fresh = await Table.findById(candidateId);
+          if (fresh && getOpenQuickPlayTables([fresh]).length &&
+              Array.from({ length: fresh.maxPlayers }, (_, seat) => seat).some(seat =>
+                !fresh.players.some(player => player.seat === seat))) {
+            const currentWallet = await ensureWalletForUser(userId);
+            const currentRtc = resolveBalanceForMode(currentWallet, GameMode.FREE_RTC_TABLE);
+            if (getQuickPlayCandidates([fresh], { availableRtc: currentRtc }).length) {
+              const verified = await Table.findById(candidateId);
+              if (verified && verified.__v === fresh.__v &&
+                  getQuickPlayCandidates([verified], { availableRtc: currentRtc }).length) {
+                tableId = candidateId;
+                table = verified;
+                selectedAutomatically = true;
+                break;
+              }
+            } else {
+              insufficientRtc = true;
+            }
+          }
+          await release(joinKey, owner);
+          acquired = false;
+        }
+        if (!selectedAutomatically) {
+          return socket.emit("gameError", { message: insufficientRtc
+            ? INSUFFICIENT_RTC_MESSAGE : "No open tables available right now." });
+        }
+      }
+      if (!table) {
+        return socket.emit("gameError", { message: "Table not found." });
+      }
       const tableMode = (table.mode as GameMode | undefined)
         ?? ((contestId || table.activeContestId) ? GameMode.USD_CONTEST : GameMode.FREE_RTC_TABLE);
       console.log(`DEBUG: joinTable: tableId=${tableId}, userId=${userId}, isPromo=${table.isPromo}, spectator=${!!spectator}`);
@@ -1527,8 +1537,10 @@ const setupSocketHandlers = (io: Server) => {
 
       if (!acquired) acquired = !!await redisClient.set(joinKey, owner, { NX: true, EX: 30 });
       if (!acquired) return socket.emit("gameError", { message: "Table busy. Please retry." });
-      const fresh = await Table.findById(tableId);
-      if (!fresh || fresh.__v !== table.__v) return socket.emit("gameError", { message: "Table changed. Please retry." });
+      if (!selectedAutomatically) {
+        const fresh = await Table.findById(tableId);
+        if (!fresh || fresh.__v !== table.__v) return socket.emit("gameError", { message: "Table changed. Please retry." });
+      }
       let validatedInvite: any | null = null;
       try {
         validatedInvite = await validateInviteForTable(table._id.toString(), inviteCode);
@@ -1573,7 +1585,8 @@ const setupSocketHandlers = (io: Server) => {
       }
 
       // Validate player's balance for new joins only (USD contest joins are validated via ContestService).
-      if (tableMode !== GameMode.USD_CONTEST) {
+      // Automatic candidates have already passed a current balance check under both admission locks.
+      if (!selectedAutomatically && tableMode !== GameMode.USD_CONTEST) {
         const wallet = await ensureWalletForUser(userId);
         const availableForMode = resolveBalanceForMode(wallet, tableMode);
         if (!hasAdmissionBalance(table.stake, tableMode, availableForMode)) {

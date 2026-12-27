@@ -26,6 +26,7 @@ import {
 import {
   QuickPlayTableCandidate,
   getQuickPlayCandidates,
+  getOpenQuickPlayTables,
   pickQuickPlayTable,
   INSUFFICIENT_RTC_MESSAGE
 } from '../services/quickPlayService';
@@ -306,7 +307,7 @@ router.post(
       };
       const tables = await Table.find(query).select(quickPlayFields);
       const candidates = getQuickPlayCandidates(tables, { beginnerMode, availableRtc });
-      if (!candidates.length && getQuickPlayCandidates(tables).length) {
+      if (!candidates.length && getOpenQuickPlayTables(tables).length) {
         return res.status(403).json({ code: 'INSUFFICIENT_RTC_BALANCE', message: INSUFFICIENT_RTC_MESSAGE });
       }
       const selection = await revalidateQuickPlayCandidates(query, candidates, beginnerMode, availableRtc);
@@ -317,7 +318,7 @@ router.post(
       ) {
         // The affordable candidates may have filled while the recommendation was being checked.
         const currentTables = await Table.find(query).select(quickPlayFields);
-        if (getQuickPlayCandidates(currentTables).length &&
+        if (getOpenQuickPlayTables(currentTables).length &&
             !getQuickPlayCandidates(currentTables, { beginnerMode, availableRtc }).length) {
           return res.status(403).json({ code: 'INSUFFICIENT_RTC_BALANCE', message: INSUFFICIENT_RTC_MESSAGE });
         }

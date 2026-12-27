@@ -14,7 +14,7 @@ import {
 } from '../services/quickPlayService';
 
 import { ensureWalletForUser } from '../services/walletProvisioningService';
-import { resolveBalanceForMode } from '../services/seatAdmissionService';
+import { getRtcAdmissionEligibility, resolveBalanceForMode } from '../services/seatAdmissionService';
 import { GameMode } from '../domain/gameMode';
 
 const router = Router();
@@ -76,7 +76,10 @@ router.get('/activation', authMiddleware, async (req: Request, res: Response) =>
         .select('createdAt')
         .lean(),
       PresenceService.getOnlineCount(),
-      ensureWalletForUser(userId),
+      ensureWalletForUser(userId).catch((error) => {
+        console.error('[lobby] Failed to load wallet', error);
+        return null;
+      }),
     ]);
 
     const publicCribTables = tables.filter((table) => table.mode !== 'USD_CONTEST') as QuickPlayTableCandidate[];
@@ -97,6 +100,9 @@ router.get('/activation', authMiddleware, async (req: Request, res: Response) =>
 
     return res.status(200).json({
       generatedAt: new Date().toISOString(),
+      rtcAdmission: Object.fromEntries(tables
+        .filter((table) => table.mode !== GameMode.USD_CONTEST && table.mode !== GameMode.PRIVATE_USD_TABLE)
+        .map((table) => [String(table._id), getRtcAdmissionEligibility(table.stake, table.mode, wallet)])),
       summary: {
         onlinePlayers,
         activeTables: publicCribTables.filter((table) => table.status === 'in-game').length,

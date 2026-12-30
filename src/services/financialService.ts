@@ -78,11 +78,12 @@ export class FinancialService {
   static async withdraw(
     userId: string,
     amount: number,
-    reference: FinancialReference = {}
+    reference: FinancialReference = {},
+    outerSession?: mongoose.ClientSession
   ): Promise<WalletDocument> {
     assertPositiveAmount(amount);
 
-    return mongoose.connection.transaction(async (session) => {
+    const execute = async (session: mongoose.ClientSession) => {
       const wallet = await getWalletByUserId(userId, session);
       if (wallet.usdBalance < amount) {
         throw new Error('Insufficient USD funds for withdrawal.');
@@ -107,7 +108,8 @@ export class FinancialService {
       }, session);
   
       return wallet;
-    });
+    };
+    return outerSession ? execute(outerSession) : mongoose.connection.transaction(execute);
   }
 
   static async contestEntry(

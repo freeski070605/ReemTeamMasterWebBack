@@ -28,7 +28,7 @@ router.post('/request-withdrawal', authMiddleware, async (req: Request, res: Res
     return res.status(401).json({ message: 'Unauthorized: User ID not found.' });
   }
 
-  if (!amount || typeof amount !== 'number' || amount <= 0) {
+  if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) {
     return res.status(400).json({ message: 'Invalid amount provided.' });
   }
 
@@ -46,46 +46,40 @@ router.post('/request-withdrawal', authMiddleware, async (req: Request, res: Res
 
   try {
     const userObjectId = new mongoose.Types.ObjectId(userId);
-    const wallet = await ensureWalletForUser(userId);
+    const withdrawalRequest = await mongoose.connection.transaction(async (session) => {
+      const wallet = await ensureWalletForUser(userId, session);
+      if (wallet.usdBalance < amount) return null;
 
-    if (!wallet) {
-      return res.status(404).json({ message: 'Wallet not found for this user.' });
-    }
+      const request = new WithdrawalRequest({
+        userId: userObjectId,
+        amount,
+        payoutMethod,
+        payoutAddress,
+        status: 'pending',
+      });
+      await request.save({ session });
 
-    if (wallet.availableBalance < amount) {
+      await FinancialService.withdraw(userId, amount, {
+        referenceType: 'withdrawal_request',
+        referenceId: request._id.toString(),
+        metadata: { payoutMethod },
+      }, session);
+
+      const transaction = new Transaction({
+        userId: userObjectId,
+        type: 'Withdrawal',
+        amount: -amount,
+        currency: 'USD',
+        status: 'Pending',
+        details: { withdrawalRequestId: request._id },
+      });
+      await transaction.save({ session });
+      return request;
+    });
+
+    if (!withdrawalRequest) {
       return res.status(400).json({ message: 'Insufficient funds for withdrawal.' });
     }
-
-    // Create new withdrawal request
-    const withdrawalRequest = new WithdrawalRequest({
-      userId: userObjectId,
-      amount,
-      payoutMethod,
-      payoutAddress,
-      status: 'pending',
-    });
-    await withdrawalRequest.save();
-
-    // Reserve USD funds through the new financial boundary.
-    await FinancialService.withdraw(userId, amount, {
-      referenceType: 'withdrawal_request',
-      referenceId: withdrawalRequest._id.toString(),
-      metadata: {
-        payoutMethod,
-      },
-    });
-
-    // Create a new transaction
-    const transaction = new Transaction({
-      userId: userObjectId,
-      type: 'Withdrawal',
-      amount: -amount,
-      status: 'Pending',
-      details: {
-        withdrawalRequestId: withdrawalRequest._id,
-      },
-    });
-    await transaction.save();
 
     res.status(200).json({ message: 'Withdrawal request submitted successfully.', requestId: withdrawalRequest._id });
 

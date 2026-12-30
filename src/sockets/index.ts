@@ -549,7 +549,7 @@ const resolveRoundReadyConfig = async (
   };
 };
 
-const scheduleTurnExpiryTimer = (io: Server, tableId: string, gameState: IGameState) => {
+const scheduleTurnExpiryTimer = (io: Server, tableId: string, gameState: IGameState, minimumDelayMs = 0) => {
   clearTurnExpiryTimer(tableId);
 
   if (gameState.status !== "in-progress") {
@@ -562,15 +562,24 @@ const scheduleTurnExpiryTimer = (io: Server, tableId: string, gameState: IGameSt
   }
 
   const turnExpiresAt = resolveTurnExpiresAt(gameState);
-  const remainingMs = Math.max(0, turnExpiresAt - Date.now());
+  const remainingMs = Math.max(minimumDelayMs, turnExpiresAt - Date.now());
   const expectedTurn = gameState.turn;
   const expectedPlayerId = currentPlayer.userId;
 
   const timer = setTimeout(() => {
+    if (turnExpiryTimers.get(tableId) !== timer) return;
+    turnExpiryTimers.delete(tableId);
     void handleTurnExpiration(io, tableId, expectedTurn, expectedPlayerId);
   }, remainingMs);
 
   turnExpiryTimers.set(tableId, timer);
+};
+
+const retryTurnExpiry = async (io: Server, tableId: string) => {
+  const latest = await loadGameState(tableId);
+  if (latest?.status === "in-progress" && !turnExpiryTimers.has(tableId)) {
+    scheduleTurnExpiryTimer(io, tableId, latest, 250);
+  }
 };
 
 const canAutoDeclare41 = (player: IGameState["players"][number] | undefined): boolean => {
@@ -665,6 +674,8 @@ const handleTurnExpiration = async (
   });
 
   if (!lockAcquired) {
+    // The other worker may exit without advancing the turn. Retry against the persisted deadline.
+    await retryTurnExpiry(io, tableId);
     return;
   }
 
@@ -819,6 +830,10 @@ const handleTurnExpiration = async (
     await publish(io, tableId, "gameStateUpdate", nextState);
     runTurnLoop(io, tableId, nextState);
   } catch (error) {
+    if (error instanceof Error && error.message === "State changed. Resync required.") {
+      await retryTurnExpiry(io, tableId);
+      return;
+    }
     console.error("Error while handling turn expiration:", error);
   } finally {
     await release(lockKey, owner);

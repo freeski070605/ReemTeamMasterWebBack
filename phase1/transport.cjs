@@ -9,7 +9,7 @@ const runItBack = process.argv.includes('--run-it-back')
 const browser = process.argv.includes('--browser')
 const secret = randomBytes(32).toString('hex')
 const tableId = randomBytes(12).toString('hex')
-const ids = ['a','b','c'].map(x=>x.repeat(24))
+const ids = ['a','b','c','7'].map(x=>x.repeat(24))
 const users = ids.map((_id,i)=>({_id,username:'Fixture'+i,role:'user',vipStatus:'ACTIVE',
   refreshSessions:[{tokenHash:createHash('sha256').update(_id).digest('hex'),expiresAt:new Date(Date.now()+600000)}]}))
 const table = {_id:tableId, name:'Local', status:'in-game',mode:'FREE_RTC_TABLE',
@@ -255,12 +255,93 @@ async function verifyRunItBack(){
   setTimeout(()=>memory.delete(transitionKey),remaining+100)
   const promoNext=await waitState(viewer,s=>s.status==='in-progress'&&s.revision>promoReady.revision,25000)
   assert.equal(promoNext.turn,1);assert.notEqual((await game.loadGameState(tableId)).roundId,promo.roundId)
-  assert.equal(settled.length,2);assert.equal(entries.length,2)
+  // Promotional rounds settle for display without creating a financial match record.
+  assert.equal(settled.length,1);assert.equal(entries.length,2)
   assert.deepEqual(settlementCalls,[state.roundId,promo.roundId])
   assert.notEqual(promoNext.roundId,promoReady.roundId)
-  assert(!promoNext.deck && promoNext.players.every(p=>!p.hand))
+  // Phase 2 exposes the bottom bot's hand to an authorized promo viewer by default.
+  assert(!promoNext.deck && promoNext.players[0].hand && promoNext.players.slice(1).every(p=>!p.hand))
+  assert.equal(promoNext.promo.bottomUserId,promoNext.players[0].userId)
+  table.promoRevealAll=true;table.promoCleanRecording=true
+  const revealed=once(viewer,'gameStateUpdate')
+  viewer.emit('presenceHeartbeat',{revision:-1})
+  const revealView=await revealed
+  assert(revealView.players.every(p=>p.hand)&&!revealView.deck&&revealView.promo.cleanRecording)
+  table.promoRevealAll=false;table.promoCleanRecording=false
+  const denied=client(url,{auth:{token:token(1)},transports:['websocket'],reconnection:false,forceNew:true})
+  await once(denied,'connect')
+  const spectatorError=once(denied,'gameError')
+  denied.emit('joinTable',{tableId,spectator:true})
+  assert.match((await spectatorError).message,/Admin access/)
+  denied.disconnect()
   console.log('PASS all-AI promotional table advances after readiness deadline')
   viewer.disconnect()
+
+  // Exercise the normal readiness timeout with a disconnected human and an explicit departure.
+  table.isPromo=false;table.isPrivate=false;table.minPlayers=2;users[2].role='user'
+  const occupancy={}
+  const leaving=new Set()
+  const players=ids.slice(0,3).map((userId,seat)=>({userId,username:users[seat].username,seat,isAI:false}))
+  players.push({userId:'8'.repeat(24),username:'Bot',seat:3,isAI:true})
+  for(const player of players)occupancy[player.userId]=JSON.stringify(player)
+  Object.assign(inMemory,{
+    hGetAll:async()=>({...occupancy}),
+    hDel:async(_key,id)=>Number(delete occupancy[id]),
+    hSet:async()=>1,
+    sAdd:async(_key,id)=>leaving.add(id),
+    sMembers:async()=>[...leaving],
+    del:async key=>key.endsWith(':leaving')?leaving.clear():Number(memory.delete(key)),
+  })
+  modules['models/Table'].findOneAndUpdate=async(query)=>{
+    const id=String(query['players.userId'])
+    if(!table.players.some(p=>p.userId===id))return null
+    table.players=table.players.filter(p=>p.userId!==id)
+    table.currentPlayerCount--
+    return table
+  }
+  const mixed=await fixture(players,0)
+  const [staying,interrupted,departing]=await Promise.all([connect(0),connect(1),connect(2)])
+  const ack=once(departing,'ackLeaveRequest')
+  departing.emit('requestLeaveTable',{tableId,expectedRevision:mixed.revision})
+  await ack
+  interrupted.disconnect()
+  const mixedReady=waitState(staying,s=>s.roundReadyDeadline && s.roundSettlementStatus==='settled')
+  staying.emit('drawCard',{tableId,source:'deck',expectedRevision:mixed.revision})
+  const completed=await mixedReady
+  const readyHuman=waitState(staying,s=>s.roundReadyPlayerIds?.includes(ids[0]))
+  staying.emit('putIn',{tableId,expectedRevision:completed.revision})
+  const readyState=await readyHuman
+  const readyDeparture=waitState(staying,s=>s.roundReadyPlayerIds?.includes(ids[2]))
+  departing.emit('putIn',{tableId,expectedRevision:readyState.revision})
+  await readyDeparture
+  const nextMixed=await waitState(staying,s=>s.status==='in-progress'&&s.roundId!==mixed.roundId,30000)
+  assert.deepEqual(nextMixed.players.map(p=>p.userId),[ids[0],players[3].userId])
+  assert.equal(table.currentPlayerCount,2)
+  assert.deepEqual(Object.keys(occupancy).sort(),[ids[0],players[3].userId].sort())
+  assert.equal(leaving.size,0)
+  assert.equal(settled.length,2);assert.equal(entries.length,6)
+  console.log('PASS Run It Back removes disconnected and departing humans, retains ready human and AI, and posts one next entry')
+  staying.disconnect();departing.disconnect()
+
+  const replacementPlayers=[players[0],players[1],{...players[3],seat:2}]
+  for(const player of replacementPlayers)occupancy[player.userId]=JSON.stringify(player)
+  const replacement=await fixture(replacementPlayers,0)
+  const [firstHuman,secondHuman]=await Promise.all([connect(0),connect(1)])
+  const replacementReady=waitState(firstHuman,s=>s.roundReadyDeadline&&s.roundSettlementStatus==='settled')
+  firstHuman.emit('drawCard',{tableId,source:'deck',expectedRevision:replacement.revision})
+  const replacementEnd=await replacementReady
+  const firstReady=waitState(firstHuman,s=>s.roundReadyPlayerIds?.includes(ids[0]))
+  firstHuman.emit('putIn',{tableId,expectedRevision:replacementEnd.revision})
+  const firstReadyState=await firstReady
+  const humanOnly=waitState(firstHuman,s=>s.status==='in-progress'&&s.roundId!==replacement.roundId)
+  secondHuman.emit('putIn',{tableId,expectedRevision:firstReadyState.revision})
+  assert.deepEqual((await humanOnly).players.map(p=>p.userId),ids.slice(0,2))
+  assert.deepEqual(table.players.map(p=>p.seat),[0,1])
+  assert.equal(table.currentPlayerCount,2)
+  assert(!occupancy[players[3].userId])
+  assert.equal(settled.length,3);assert.equal(entries.length,10)
+  console.log('PASS two ready humans replace the AI at the next hand without losing seat indexes')
+  firstHuman.disconnect();secondHuman.disconnect()
 }
 
 async function run(){
@@ -401,7 +482,7 @@ async function run(){
     s.emit('joinTable',{tableId,userId:ids[i],username:'fake'})
     const view=await result
     assert.equal(view.players[i].username,users[i].username)
-    assert(!view.deck && view.players[i].hand && !view.players[1-i].handOrder)
+    assert(!view.deck && view.players[i].hand && view.players.every((p,index)=>index===i||!p.handOrder))
     return [s,view]
   }
   await once(connect(null),'connect_error')
@@ -604,18 +685,65 @@ async function run(){
   again.emit('requestInitialGameState',{tableId})
   await disconnected
   console.log('PASS HTTP middleware and live socket revocation')
-  if(process.argv.includes('--redis')){
+  {
     const restart={...state,revision:(await game.loadGameState(tableId)).revision,turnExpiresAt:Date.now()-1}
     await game.saveGameState(restart)
     if(!mongo)modules['models/Table'].find=()=>({select:()=>({lean:()=>[table]})})
     const advanced=once(resume,'gameStateUpdate')
+    const expiryKey='lock:turn-expiration:'+tableId
+    await redisClient.set(expiryKey,'competing-worker',{NX:true,EX:5})
+    if(redisClient===inMemory){
+      const originalEval=inMemory.eval
+      inMemory.eval=function(script,options){
+        const [key]=options.keys
+        const [,next]=options.arguments
+        if(key===`game:${tableId}`&&next&&JSON.parse(next).turn===restart.turn+1){
+          // Another worker commits a same-turn revision immediately before the timeout write.
+          const competing=JSON.parse(memory.get(key))
+          competing.revision++
+          memory.set(key,JSON.stringify(competing))
+          inMemory.eval=originalEval
+        }
+        return originalEval(script,options)
+      }
+    }
     await handlers.resumeGames(io)
     await handlers.resumeGames(io)
+    setTimeout(async()=>{
+      if(redisClient===inMemory)memory.delete(expiryKey)
+      else await redisClient.del(expiryKey)
+    },150)
     const recovered=await advanced
     assert.equal(recovered.turn,state.turn+1)
     assert.equal(recovered.currentPlayerIndex,0)
     assert(!recovered.deck && !recovered.players[0].hand)
-    console.log('PASS repeated startup recovery of overdue turn over Redis')
+    console.log('PASS repeated startup recovery of overdue turn after lock contention'+(redisClient===inMemory?' and revision conflict':''))
+  }
+  if(!mongo){
+    duplicate.disconnect();resume.disconnect()
+    users[0].refreshSessions=[{tokenHash:createHash('sha256').update(ids[0]).digest('hex'),expiresAt:new Date(Date.now()+600000)}]
+    for(const count of [3,4]){
+      table.players=ids.slice(0,count).map((userId,seat)=>({userId,seat,isAI:false,username:users[seat].username}))
+      let session
+      do {session=await game.initializeGame(table,table.players)}
+      while(session.status!=='in-progress'||session.players.some(p=>p.startingHandValue===41))
+      session.revision=(await game.loadGameState(tableId)).revision
+      await game.saveGameState(session)
+      const joined=await Promise.all(table.players.map((_,i)=>join(i)))
+      for(const [i,[,view]] of joined.entries()){
+        assert.equal(view.players.length,count)
+        assert.equal(view.revision,session.revision)
+        assert(view.players.every((p,index)=>index===i?!!p.hand:!p.hand))
+      }
+      const acting=session.currentPlayerIndex
+      joined[acting][0].disconnect()
+      const [reconnected,view]=await join(acting)
+      assert.deepEqual(view.players[acting].hand,joined[acting][1].players[acting].hand)
+      assert.equal(view.turnExpiresAt,session.turnExpiresAt)
+      for(const [socket] of joined)socket.disconnect()
+      reconnected.disconnect()
+      console.log(`PASS ${count}-human concurrent seat recovery, private hands and active-turn interruption`)
+    }
   }
 }
 async function stop(code){

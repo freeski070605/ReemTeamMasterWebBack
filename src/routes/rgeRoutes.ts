@@ -6,7 +6,7 @@ const router = Router();
 router.use((req, res, next) => {
   const configuredToken = (process.env.RGE_INTERNAL_TOKEN || '').trim();
   if (!configuredToken) {
-    next();
+    res.status(503).json({ message: 'RGE feed is not configured.' });
     return;
   }
 

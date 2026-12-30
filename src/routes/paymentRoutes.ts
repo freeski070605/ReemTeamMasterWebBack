@@ -6,10 +6,11 @@ import { RTC_PURCHASE_BUNDLES, RtcPurchaseBundle } from '../config/economy';
 import { isSquareAuthFailure, isSquareCatalogObjectNotFoundError } from '../utils/squareErrors';
 import User from '../models/User';
 import DepositCheckout from '../models/DepositCheckout';
-import { quoteUsdDeposit } from '../config/usdDepositFee';
+import { quoteUsdDeposit, USD_DEPOSIT_MINIMUM_CENTS } from '../config/usdDepositFee';
 
 const router = Router();
 const CHECKOUT_DISPLAY_NAME_MAX_LENGTH = 60;
+const INVALID_DEPOSIT_MESSAGE = `Enter a valid USD deposit of at least $${(USD_DEPOSIT_MINIMUM_CENTS / 100).toFixed(2)} before fees.`;
 
 const buildSquareReferenceId = (
   rawUserId: unknown,
@@ -165,7 +166,7 @@ const handleSquareError = (res: Response, error: unknown, fallbackMessage: strin
 
 router.post('/deposit-quote', authMiddleware, (req: Request, res: Response) => {
   const quote = quoteUsdDeposit(req.body?.amount);
-  return quote ? res.json(quote) : res.status(400).json({ message: 'Invalid deposit amount.' });
+  return quote ? res.json(quote) : res.status(400).json({ message: INVALID_DEPOSIT_MESSAGE });
 });
 
 router.post('/create-checkout', authMiddleware, async (req: Request, res: Response) => {
@@ -178,7 +179,7 @@ router.post('/create-checkout', authMiddleware, async (req: Request, res: Respon
 
   try {
     const quote = quoteUsdDeposit(amount);
-    if (!quote) return res.status(400).json({ message: 'Invalid amount provided.' });
+    if (!quote) return res.status(400).json({ message: INVALID_DEPOSIT_MESSAGE });
     if (quote.feeCents !== 0 || principalCents !== undefined || feeCents !== undefined || totalCents !== undefined) {
       if (principalCents !== quote.principalCents || feeCents !== quote.feeCents || totalCents !== quote.totalCents) {
         return res.status(409).json({ message: 'Deposit quote changed. Review the updated amounts before checkout.' });

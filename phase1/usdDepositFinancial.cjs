@@ -112,10 +112,24 @@ async function payment(orderId, id, amount, extra = {}) {
     return res;
 }
 async function main() {
-    for (const [amount, fee, total] of [[10, 63, 1063], [25, 113, 2613], [50, 195, 5195], [100, 360, 10360], [250, 855, 25855], [5, 47, 547], [0.01, 30, 31], [12.34, 71, 1305]])
+    for (const [amount, fee, total] of [[20, 96, 2096], [20.01, 96, 2097], [20.16, 97, 2113], [25, 113, 2613], [50, 195, 5195], [100, 360, 10360], [200, 690, 20690], [250, 855, 25855], [400, 1350, 41350]])
         assert.deepEqual(quoteUsdDeposit(amount), { principalCents: Math.round(amount * 100), feeCents: fee, totalCents: total });
-    for (const v of [0, -1, Infinity, NaN, 1.001, '25'])
+    for (const v of [0, -1, Infinity, NaN, 0.01, 5, 10, 19.99, 19.999, 20.001, '25'])
         assert.equal(quoteUsdDeposit(v), null);
+    for (const enabled of ['false', 'true']) {
+        process.env.USD_DEPOSIT_FEE_ENABLED = enabled;
+        for (const amount of [0, 5, 10, 19, 19.99, 19.999]) {
+            assert.equal((await call(paymentRouter, '/deposit-quote', { amount })).code, 400);
+            assert.equal((await call(paymentRouter, '/create-checkout', { amount })).code, 400);
+        }
+        const manipulated = { amount: 19.99, principalCents: 1999, feeCents: 96, totalCents: 2095 };
+        assert.equal((await call(paymentRouter, '/create-checkout', manipulated)).code, 400);
+        const minimum = await call(paymentRouter, '/deposit-quote', { amount: 20 });
+        assert.equal(minimum.code, 200);
+        assert.equal(minimum.body.totalCents, enabled === 'true' ? 2096 : 2000);
+    }
+    assert.equal(sequence, 0);
+    console.log('PASS $20 principal minimum in both fee configurations; no checkout for smaller amounts');
     const quote = (await call(paymentRouter, '/deposit-quote', { amount: 25 })).body;
     for (const body of [{ amount: 25, ...quote, feeCents: 0 }, { amount: 25, ...quote, totalCents: 2500 }, { amount: 26, ...quote }])
         assert.equal((await call(paymentRouter, '/create-checkout', body)).code, 409);
@@ -145,19 +159,25 @@ async function main() {
     assert.equal(ledger[0].metadata.totalCents, 2613);
     assert.deepEqual(quoteUsdDeposit(25), { principalCents: 2500, feeCents: 0, totalCents: 2500 });
     delete process.env.USD_DEPOSIT_FEE_ENABLED;
-    assert.equal(quoteUsdDeposit(25).feeCents, 113);
+    assert.equal(quoteUsdDeposit(25).feeCents, 0);
     process.env.USD_DEPOSIT_FEE_ENABLED = 'false';
-    assert.equal((await call(paymentRouter, '/create-checkout', { amount: 25 })).code, 200);
-    assert.equal(lastRequest.order.lineItems[0].basePriceMoney.amount, 2500n);
-    assert.equal((await payment('fixture-2', 'p3', 2500)).code, 200);
+    assert.equal((await call(paymentRouter, '/create-checkout', { amount: 20 })).code, 200);
+    assert.equal(lastRequest.order.lineItems[0].basePriceMoney.amount, 2000n);
+    assert.equal((await payment('fixture-2', 'p3', 2000)).code, 200);
     orders.set('legacy', { metadata: { userId, purchaseType: 'usd_deposit' } });
     assert.equal((await payment('legacy', 'p4', 1000)).code, 200);
     assert.equal((await payment('legacy', 'p4', 1000)).code, 200);
-    assert.equal(wallet.usdBalance, 60);
+    assert.equal(wallet.usdBalance, 55);
     assert.equal(receipts.length, 3);
     orders.set('missing', { metadata: { userId, purchaseType: 'usd_deposit_v2' } });
     assert.equal((await payment('missing', 'p5', 2613)).code, 500);
-    assert.equal(wallet.usdBalance, 60);
+    assert.equal(wallet.usdBalance, 55);
+    // A previously issued checkout below the new minimum must still reconcile.
+    await Checkout.create({ orderId: 'old-checkout', userId, principalCents: 1000, feeCents: 63, totalCents: 1063 });
+    assert.equal((await payment('old-checkout', 'p6', 1063)).code, 200);
+    assert.equal((await payment('old-checkout', 'p6', 1063)).code, 200);
+    assert.equal(wallet.usdBalance, 65);
+    assert.equal(receipts.length, 4);
     process.env.USD_DEPOSIT_FEE_ENABLED = 'true';
     for (const [bundleId, cents] of [['bundle_4_99', 499n], ['bundle_9_99', 999n], ['bundle_19_99', 1999n]]) {
         assert.equal((await call(paymentRouter, '/create-rtc-checkout', { bundleId })).code, 200);

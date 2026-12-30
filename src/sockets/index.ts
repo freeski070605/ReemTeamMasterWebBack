@@ -38,7 +38,7 @@ const PROMO_ROUND_READY_DURATION_MS = 20000;
 const TURN_DURATION_MS = DEFAULT_TURN_DURATION_MS;
 const AI_ACTION_DELAY_MS = 1800;
 const PROMO_AI_COUNT = 4;
-const roundTransitionTimers = new Map<string, NodeJS.Timeout>();
+const roundTransitionTimers = new Map<string, { timer: NodeJS.Timeout; deadline: number; roundId?: string }>();
 const turnExpiryTimers = new Map<string, NodeJS.Timeout>();
 const aiTurnTimers = new Map<string, { timer: NodeJS.Timeout; turn: number; playerId: string }>();
 const roundCurrency = (value: number): number => Math.round(value * 100) / 100;
@@ -311,8 +311,7 @@ const settleRoundAndBroadcast = async (
     console.error("Failed to record recent players:", error);
   }
   if (isContinuousMode(settledState.mode)) {
-    await beginRoundReadyPhase(io, tableId, settledState);
-    return settledState;
+    return beginRoundReadyPhase(io, tableId, settledState);
   }
 
   const table = await Table.findById(tableId);
@@ -540,7 +539,7 @@ const addAIPlayers = async (table: TableDocument, currentPlayers: Array<{ userId
 const clearRoundTransitionTimer = (tableId: string) => {
   const timer = roundTransitionTimers.get(tableId);
   if (timer) {
-    clearTimeout(timer);
+    clearTimeout(timer.timer);
     roundTransitionTimers.delete(tableId);
   }
 };
@@ -837,7 +836,23 @@ const handleTurnExpiration = async (
   }
 };
 
-const executeRoundTransition = async (io: Server, tableId: string) => {
+type ReadyRound = Pick<IGameState, "roundId" | "roundReadyDeadline">;
+
+const scheduleRoundTransition = (io: Server, tableId: string, round: ReadyRound, delayMs?: number) => {
+  const deadline = round.roundReadyDeadline;
+  if (!deadline) return;
+  const existing = roundTransitionTimers.get(tableId);
+  if (existing && (existing.deadline !== deadline || existing.roundId !== round.roundId)) return;
+  clearRoundTransitionTimer(tableId);
+  const timer = setTimeout(() => {
+    if (roundTransitionTimers.get(tableId)?.timer !== timer) return;
+    roundTransitionTimers.delete(tableId);
+    void executeRoundTransition(io, tableId, round);
+  }, delayMs ?? Math.max(0, deadline - Date.now()));
+  roundTransitionTimers.set(tableId, { timer, deadline, roundId: round.roundId });
+};
+
+const executeRoundTransition = async (io: Server, tableId: string, round: ReadyRound) => {
   const roundLockKey = `lock:round-transition:${tableId}`;
   const owner = randomUUID();
   const lockAcquired = await redisClient.set(roundLockKey, owner, {
@@ -846,6 +861,12 @@ const executeRoundTransition = async (io: Server, tableId: string) => {
   });
 
   if (!lockAcquired) {
+    // A competing worker may have checked readiness before the deadline. Keep this round scheduled.
+    const latest = await loadGameState(tableId);
+    if (latest?.status === "round-end" && latest.roundSettlementStatus === 'settled' &&
+        latest.roundId === round.roundId && latest.roundReadyDeadline === round.roundReadyDeadline) {
+      scheduleRoundTransition(io, tableId, round, 250);
+    }
     return;
   }
 
@@ -856,7 +877,11 @@ const executeRoundTransition = async (io: Server, tableId: string) => {
     const previousGameState = await loadGameState(tableId);
     if (!previousGameState || previousGameState.status !== "round-end" ||
         previousGameState.roundSettlementStatus !== 'settled' || !previousGameState.roundReadyDeadline ||
-        (previousGameState.roundReadyDeadline > Date.now() && (table.isPromo || !allRoundPlayersReady(previousGameState)))) {
+        previousGameState.roundId !== round.roundId || previousGameState.roundReadyDeadline !== round.roundReadyDeadline) {
+      return;
+    }
+    if (previousGameState.roundReadyDeadline > Date.now() && (table.isPromo || !allRoundPlayersReady(previousGameState))) {
+      scheduleRoundTransition(io, tableId, previousGameState);
       return;
     }
 
@@ -968,9 +993,11 @@ const executeRoundTransition = async (io: Server, tableId: string) => {
       (previousGameState.currentDealerIndex + 1) % Math.max(1, playersWithDetails.length);
     console.log(`[DEALER] Dealer rotating from ${previousGameState.currentDealerIndex} to ${nextDealerIndex}`);
     const transitionBase = await loadGameState(tableId);
-    if (transitionBase && transitionBase.status !== "round-end") return;
+    if (!transitionBase || transitionBase.status !== "round-end" ||
+        transitionBase.roundSettlementStatus !== 'settled' || transitionBase.roundId !== round.roundId ||
+        transitionBase.roundReadyDeadline !== round.roundReadyDeadline) return;
     let newGameState = await initializeRoundWithEconomy(table, playersWithDetails, { dealerIndex: nextDealerIndex });
-    newGameState.revision = transitionBase?.revision;
+    newGameState.revision = transitionBase.revision;
     await saveGameState(newGameState);
     await emitWalletBalanceUpdates(io, tableId, newGameState);
 
@@ -1001,9 +1028,9 @@ const executeRoundTransition = async (io: Server, tableId: string) => {
   }
 };
 
-const beginRoundReadyPhase = async (io: Server, tableId: string, gameState: IGameState) => {
+const beginRoundReadyPhase = async (io: Server, tableId: string, gameState: IGameState): Promise<IGameState> => {
   if (gameState.status !== "round-end") {
-    return;
+    return gameState;
   }
 
   clearRoundTransitionTimer(tableId);
@@ -1018,16 +1045,13 @@ const beginRoundReadyPhase = async (io: Server, tableId: string, gameState: IGam
   };
 
   await saveGameState(updatedGameState);
+  scheduleRoundTransition(io, tableId, updatedGameState);
   await publish(io, tableId, "gameStateUpdate", updatedGameState);
 
-  const timer = setTimeout(() => {
-    void executeRoundTransition(io, tableId);
-  }, roundReadyDurationMs);
-  roundTransitionTimers.set(tableId, timer);
-
   if (!isPromo && allRoundPlayersReady(updatedGameState)) {
-    await executeRoundTransition(io, tableId);
+    await executeRoundTransition(io, tableId, updatedGameState);
   }
+  return updatedGameState;
 };
 
 // Helper to handle AI turns
@@ -1295,10 +1319,7 @@ function resumeTimers(io: Server, state: IGameState) {
   runTurnLoop(io, tableId, state);
   if (state.status === 'round-end' && state.roundSettlementStatus === 'settled' &&
       roundReadyDeadline && !roundTransitionTimers.has(tableId)) {
-    roundTransitionTimers.set(tableId, setTimeout(() => {
-      roundTransitionTimers.delete(tableId);
-      void executeRoundTransition(io, tableId);
-    }, Math.max(0, roundReadyDeadline - Date.now())));
+    scheduleRoundTransition(io, tableId, state);
   }
 }
 
@@ -1880,6 +1901,7 @@ const setupSocketHandlers = (io: Server) => {
       }
 
       const readySet = new Set(gameState.roundReadyPlayerIds ?? []);
+      if (readySet.has(userId)) return;
       readySet.add(userId);
       const updatedGameState: IGameState = {
         ...gameState,
@@ -1894,7 +1916,7 @@ const setupSocketHandlers = (io: Server) => {
       await publish(io, tableId, "gameStateUpdate", updatedGameState);
 
       if (allRoundPlayersReady(updatedGameState)) {
-        await executeRoundTransition(io, tableId);
+        await executeRoundTransition(io, tableId, updatedGameState);
       }
     });
 

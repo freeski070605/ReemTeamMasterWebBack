@@ -5,6 +5,7 @@ const { Server } = require('socket.io')
 const { io: client } = require('../../frontend/node_modules/socket.io-client')
 const assert = require('assert/strict')
 const mongo=process.argv.includes('--mongo')
+const runItBack = process.argv.includes('--run-it-back')
 const browser = process.argv.includes('--browser')
 const secret = randomBytes(32).toString('hex')
 const tableId = randomBytes(12).toString('hex')
@@ -145,6 +146,123 @@ const once=(s,event)=>new Promise((resolve,reject)=>{
   const timer=setTimeout(()=>reject(Error('Timeout '+event)),4000)
   s.once(event,value=>{clearTimeout(timer);resolve(value)})
 })
+async function verifyRunItBack(){
+  assert(!mongo && !browser && redisClient===inMemory)
+  const game=modules['game/gameEngine']
+  // Deterministic opening hands avoid random automatic wins in the transition assertions.
+  modules['game/deck'].shuffleDeck=deck=>deck
+  Object.assign(inMemory,{sMembers:async()=>[],del:async k=>Number(memory.delete(k)),hGetAll:async()=>({})})
+  Object.assign(table,{stake:1,minPlayers:2,maxPlayers:4,currentPlayerCount:2,save:async()=>{}})
+  modules['models/User'].find=q=>query(users.filter(u=>q._id.$in.map(String).includes(u._id)))
+  modules.mongoose=require('mongoose')
+  load('constants/promoAi')
+  const settled=[],entries=[]
+  let releaseEntry, signalEntryStarted
+  const entryStarted=new Promise(resolve=>{signalEntryStarted=resolve})
+  const finishEntry=new Promise(resolve=>{releaseEntry=resolve})
+  class Match {
+    constructor(data){Object.assign(this,data)}
+    static findOne(q){return settled.find(m=>m.settlementRoundId===q.settlementRoundId)}
+    async save(){settled.push(this)}
+  }
+  Object.assign(modules,{'models/Match':Match,'models/TournamentTicket':{},'services/ledgerService':{},
+    'services/financialService':{},'services/rtcEconomyService':{RtcEconomyService:{
+      rtcAnte:async(id,amount,mode,ref)=>{
+        entries.push(ref.referenceId)
+        if(entries.length===2){signalEntryStarted();await finishEntry}
+      },rtcBurnLog:async()=>{},rtcPrizeCredit:async()=>{}
+    }}})
+  const mode=load('services/modeController').ModeController
+  const settlementCalls=[]
+  const settle=mode.settleRound.bind(mode)
+  mode.settleRound=async state=>{settlementCalls.push(state.roundId);return settle(state)}
+  const handlers=load('sockets/index'); handlers.default(io)
+  await new Promise(resolve=>http.listen(0,'127.0.0.1',resolve))
+  const url='http://127.0.0.1:'+http.address().port
+  const token=i=>modules['utils/jwt'].generateToken({id:ids[i],sid:createHash('sha256').update(ids[i]).digest('hex')})
+  const connect=async(i,spectator=false)=>{
+    const socket=client(url,{auth:{token:token(i)},transports:['websocket'],reconnection:false,forceNew:true})
+    await once(socket,'connect')
+    const initial=once(socket,'initialGameState')
+    socket.emit('joinTable',{tableId,userId:ids[i],spectator})
+    await initial
+    return socket
+  }
+  const waitState=(socket,predicate,timeout=4000)=>new Promise((resolve,reject)=>{
+    const timer=setTimeout(()=>{socket.off('gameStateUpdate',listener);reject(Error('Timed out waiting for round state'))},timeout)
+    const listener=s=>{if(predicate(s)){clearTimeout(timer);socket.off('gameStateUpdate',listener);resolve(s)}}
+    socket.on('gameStateUpdate',listener)
+  })
+  async function fixture(players,currentPlayerIndex){
+    table.players=players;table.currentPlayerCount=players.length
+    let state=await game.initializeGame(table,players)
+    assert.equal(state.status,'in-progress')
+    assert(!state.players.some(p=>p.startingHandValue===41))
+    state=await mode.applyRoundEntryEconomy(state)
+    state.currentPlayerIndex=currentPlayerIndex;state.deck=state.deck.slice(0,1)
+    state.revision=(await game.loadGameState(tableId))?.revision
+    await game.saveGameState(state)
+    return state
+  }
+  const state=await fixture([{userId:ids[0],username:users[0].username,seat:0,isAI:false},{userId:ids[1],username:'AI',seat:1,isAI:true}],0)
+  const human=await connect(0)
+  const ready=waitState(human,s=>s.roundReadyDeadline && s.roundSettlementStatus==='settled')
+  human.emit('drawCard',{tableId,source:'deck',expectedRevision:state.revision})
+  human.emit('drawCard',{tableId,source:'deck',expectedRevision:state.revision})
+  const ended=await ready
+  assert.equal(ended.roundEndedBy,'DECK_EMPTY');assert.deepEqual(ended.roundReadyPlayerIds,[ids[1]])
+  const transitionKey='lock:round-transition:'+tableId
+  memory.set(transitionKey,'competing-worker')
+  const next=waitState(human,s=>s.status==='in-progress' && s.revision>ended.revision)
+  const allReady=waitState(human,s=>s.roundReadyPlayerIds?.length===2)
+  human.emit('putIn',{tableId,expectedRevision:ended.revision})
+  human.emit('putIn',{tableId,expectedRevision:ended.revision})
+  const locked=await allReady
+  human.emit('putIn',{tableId,expectedRevision:locked.revision})
+  await new Promise(resolve=>setTimeout(resolve,100))
+  assert.equal((await game.loadGameState(tableId)).revision,locked.revision)
+  memory.delete(transitionKey)
+  await entryStarted
+  // A repeat ready packet while next-hand entry is pending must not invalidate its revision.
+  human.emit('putIn',{tableId,expectedRevision:locked.revision})
+  await new Promise(resolve=>setTimeout(resolve,100))
+  assert.equal((await game.loadGameState(tableId)).revision,locked.revision)
+  releaseEntry()
+  const second=await next
+  const persisted=await game.loadGameState(tableId)
+  assert.notEqual(persisted.roundId,state.roundId);assert.equal(second.turn,1)
+  assert.equal(second.roundId,persisted.roundId);assert.equal(second.currentDealerIndex,1)
+  assert.equal(persisted.roundReadyDeadline,null);assert.deepEqual(persisted.roundReadyPlayerIds,[])
+  assert.deepEqual(settlementCalls,[state.roundId])
+  assert.equal(settled.length,1);assert.equal(entries.length,2)
+  assert.equal(persisted.players.length,2);assert(!second.deck && !second.players[1].hand)
+  const staleReady=once(human,'gameError')
+  human.emit('putIn',{tableId,expectedRevision:locked.revision})
+  await staleReady
+  assert.equal((await game.loadGameState(tableId)).roundId,persisted.roundId)
+  assert.deepEqual(settlementCalls,[state.roundId])
+  assert.equal(entries.length,2)
+  console.log('PASS human versus AI deck exhaustion, duplicate draw and ready, one settlement and one next entry')
+  human.disconnect()
+  table.isPromo=true;table.isPrivate=true;table.minPlayers=4;users[2].role='admin'
+  const promo=await fixture(['d','e','f','1'].map((id,seat)=>({userId:id.repeat(24),username:'Bot'+seat,seat,isAI:true})),0)
+  modules['game/aiPlayer'].getAIPlayerAction=()=>({type:'draw',payload:{source:'deck'}})
+  const viewer=await connect(2,true)
+  const promoReady=await waitState(viewer,s=>s.roundReadyDeadline && s.roundSettlementStatus==='settled')
+  assert.equal(promoReady.roundReadyPlayerIds.length,4)
+  const remaining=Math.max(0,promoReady.roundReadyDeadline-Date.now())
+  setTimeout(()=>memory.set(transitionKey,'competing-worker'),Math.max(0,remaining-150))
+  setTimeout(()=>memory.delete(transitionKey),remaining+100)
+  const promoNext=await waitState(viewer,s=>s.status==='in-progress'&&s.revision>promoReady.revision,25000)
+  assert.equal(promoNext.turn,1);assert.notEqual((await game.loadGameState(tableId)).roundId,promo.roundId)
+  assert.equal(settled.length,2);assert.equal(entries.length,2)
+  assert.deepEqual(settlementCalls,[state.roundId,promo.roundId])
+  assert.notEqual(promoNext.roundId,promoReady.roundId)
+  assert(!promoNext.deck && promoNext.players.every(p=>!p.hand))
+  console.log('PASS all-AI promotional table advances after readiness deadline')
+  viewer.disconnect()
+}
+
 async function run(){
   if(process.argv.includes('--redis')) await startRedis()
   modules['config/redis']={redisClient}
@@ -158,6 +276,7 @@ async function run(){
   }
   for(const file of ['constants/roles','utils/vip','domain/gameMode','utils/jwt','utils/playerSession','middleware/auth',
     'game/deck','game/gameEngine','game/views','game/aiPlayer','services/seatAdmissionService','services/quickPlayService','sockets/access'])load(file)
+  if(runItBack) return verifyRunItBack()
   if(!browser){
     routes()
     app.use('/api/tables',load('routes/tableRoutes').default)

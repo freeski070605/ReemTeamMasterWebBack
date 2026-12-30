@@ -31,7 +31,7 @@ export function snapshot(s: IGameState, actor?: string) {
   const a = s.lastAction;
   const data = a?.payload ?? {};
   return {
-    tableId: s.tableId, revision: s.revision ?? 0, mode: s.mode, contestId: s.contestId,
+    tableId: s.tableId, roundId: s.roundId, revision: s.revision ?? 0, mode: s.mode, contestId: s.contestId,
     status: s.status, currentDealerIndex: s.currentDealerIndex, currentPlayerIndex: s.currentPlayerIndex,
     turn: s.turn, turnStartTime: s.turnStartTime, turnDurationMs: s.turnDurationMs,
     turnExpiresAt: s.turnExpiresAt, deckCount: s.deck.length, discardPile: s.discardPile.map(card),

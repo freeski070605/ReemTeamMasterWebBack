@@ -159,6 +159,9 @@ const serializeAdminTable = async (table: any) => {
     status: table.status,
     isPrivate: !!table.isPrivate,
     isPromo: !!table.isPromo,
+    promoRevealAll: table.isPromo && !!table.promoRevealAll,
+    promoCleanRecording: table.isPromo && !!table.promoCleanRecording,
+    promoActionDelayMs: table.isPromo ? (table.promoActionDelayMs ?? 1800) : undefined,
     createdBy: table.createdBy?.toString?.() ?? null,
     hostNote: table.hostNote ?? null,
     minPlayers: table.minPlayers,
@@ -1165,6 +1168,12 @@ router.post(
     try {
       let table = await Table.findOne({ isPromo: true }).sort({ updatedAt: -1, createdAt: -1 });
       const shouldReset = req.body?.reset === true;
+      const { promoRevealAll, promoCleanRecording, promoActionDelayMs } = req.body ?? {};
+      if ((promoRevealAll !== undefined && typeof promoRevealAll !== 'boolean') ||
+          (promoCleanRecording !== undefined && typeof promoCleanRecording !== 'boolean') ||
+          (promoActionDelayMs !== undefined && (!Number.isInteger(promoActionDelayMs) || promoActionDelayMs < 500 || promoActionDelayMs > 5000))) {
+        return res.status(400).json({ message: 'Invalid promotional controls.' });
+      }
 
       if (!table) {
         table = new Table({
@@ -1187,6 +1196,9 @@ router.post(
         throw new Error('Promo table could not be initialized.');
       }
       const promoTable = table;
+      if (promoRevealAll !== undefined) promoTable.promoRevealAll = promoRevealAll;
+      if (promoCleanRecording !== undefined) promoTable.promoCleanRecording = promoCleanRecording;
+      if (promoActionDelayMs !== undefined) promoTable.promoActionDelayMs = promoActionDelayMs;
 
       const currentGameState = promoTable.isNew ? null : await loadGameState(promoTable._id.toString());
       const aiCount = Array.isArray(promoTable.players) ? promoTable.players.filter((player: any) => player?.isAI).length : 0;
@@ -1197,11 +1209,17 @@ router.post(
         shouldReset ||
         !currentGameState ||
         aiCount !== PROMO_AI_NAMES.length ||
+        promoTable.players.length !== PROMO_AI_NAMES.length ||
+        (currentGameState != null && (currentGameState.players.length !== PROMO_AI_NAMES.length ||
+          currentGameState.players.some(player => !player.isAI || !promoTable.players.some(seat => String(seat.userId) === player.userId)))) ||
+        promoTable.mode !== GameMode.FREE_RTC_TABLE ||
+        !!promoTable.activeContestId ||
         hasInvalidSeats ||
         promoTable.maxPlayers !== 4 ||
         !promoTable.isPromo;
 
       if (needsSeed) {
+        if (currentGameState) return res.status(409).json({ message: "Existing promo state requires an explicit reset." });
         table = await seedPromoTableState(promoTable);
       } else {
         promoTable.name = PROMO_TABLE_NAME;
@@ -1219,6 +1237,9 @@ router.post(
         status: serialized.status,
         currentPlayerCount: serialized.currentPlayerCount,
         isPromo: serialized.isPromo,
+        promoRevealAll: serialized.promoRevealAll,
+        promoCleanRecording: serialized.promoCleanRecording,
+        promoActionDelayMs: serialized.promoActionDelayMs,
       };
 
       return res.status(200).json({

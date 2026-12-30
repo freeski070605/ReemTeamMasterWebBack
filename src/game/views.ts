@@ -26,12 +26,15 @@ export function observeAI(s: IGameState, actor: string) {
   };
 }
 
-export function snapshot(s: IGameState, actor?: string) {
+type PromoView = { bottomUserId: string; revealAll: boolean; cleanRecording: boolean };
+
+export function snapshot(s: IGameState, actor?: string, promo?: PromoView) {
   const ended = s.status === 'round-end' || s.status === 'game-end';
   const a = s.lastAction;
   const data = a?.payload ?? {};
   return {
     tableId: s.tableId, roundId: s.roundId, revision: s.revision ?? 0, mode: s.mode, contestId: s.contestId,
+    ...(promo ? { promo } : {}),
     status: s.status, currentDealerIndex: s.currentDealerIndex, currentPlayerIndex: s.currentPlayerIndex,
     turn: s.turn, turnStartTime: s.turnStartTime, turnDurationMs: s.turnDurationMs,
     turnExpiresAt: s.turnExpiresAt, deckCount: s.deck.length, discardPile: s.discardPile.map(card),
@@ -46,7 +49,8 @@ export function snapshot(s: IGameState, actor?: string) {
       ...(actor === p.userId && !p.isAI ? { hand: p.hand.map(card), handOrder: p.handOrder,
         handOrderCustomized: p.handOrderCustomized, restrictedDiscardCard: p.restrictedDiscardCard,
         startingHandValue: p.startingHandValue } : {}),
-      ...(ended && p.userId === s.roundWinnerId ? { hand: p.hand.map(card) } : {})
+      ...((promo ? p.isAI && (promo.revealAll || p.userId === promo.bottomUserId)
+        : ended && p.userId === s.roundWinnerId) ? { hand: p.hand.map(card) } : {})
     })),
     ...(ended ? {
       roundEndedBy: s.roundEndedBy, roundWinnerId: s.roundWinnerId, roundLoserId: s.roundLoserId,

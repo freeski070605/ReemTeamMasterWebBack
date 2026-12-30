@@ -355,6 +355,12 @@ export class ModeController {
 
     const table = await Table.findById(gameState.tableId).select('isPromo');
     const isPromo = table?.isPromo ?? false;
+    if (isPromo) {
+      if (mode !== GameMode.FREE_RTC_TABLE || humanPlayers.length || gameState.players.length !== 4) {
+        throw new Error('Invalid promotional round.');
+      }
+      return { ...gameState, roundEntryApplied: true };
+    }
 
     let hasAdmin = false;
     if (adminUserId) {
@@ -381,20 +387,11 @@ export class ModeController {
 
     switch (mode) {
       case GameMode.FREE_RTC_TABLE:
-        if (isPromo) {
-          // Promo tables are AI-driven capture rooms and should continue across rounds
-          // even when there is no seated human/admin inside the hand itself.
-        } else {
-          if (humanPlayers.length < 1) {
-            throw new Error(
-              'At least one human player is required to start this mode.'
-            );
-          }
-          if (gameState.players.length < 2) {
-            throw new Error(
-              'FREE_RTC_TABLE requires at least two seated players.'
-            );
-          }
+        if (humanPlayers.length < 1) {
+          throw new Error('At least one human player is required to start this mode.');
+        }
+        if (gameState.players.length < 2) {
+          throw new Error('FREE_RTC_TABLE requires at least two seated players.');
         }
         for (const player of humanPlayers) {
           await RtcEconomyService.rtcAnte(
@@ -500,6 +497,20 @@ export class ModeController {
       }
 
       const settlementData = calculateRoundSettlement(settlementState);
+      const table = await Table.findById(settlementState.tableId).select('isPromo');
+      if (table?.isPromo) {
+        if (mode !== GameMode.FREE_RTC_TABLE || settlementState.players.length !== 4 ||
+            settlementState.players.some(player => !player.isAI)) {
+          throw new Error('Invalid promotional settlement.');
+        }
+        return {
+          ...settlementState,
+          payouts: settlementData.payouts,
+          roundSettlementStatus: 'settled',
+          roundSettlementError: null,
+          roundSettledAt: Date.now(),
+        };
+      }
       const placements = settlementState.placements ?? [];
       let resolvedSettlementData = settlementData;
 

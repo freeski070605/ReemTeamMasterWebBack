@@ -304,6 +304,9 @@ const settleRoundAndBroadcast = async (
     return settledState;
   }
 
+  const settlementTable = await Table.findById(tableId);
+  if (settlementTable?.isPromo) return beginRoundReadyPhase(io, tableId, settledState);
+
   await emitWalletBalanceUpdates(io, tableId, settledState);
   try {
     await RecentPlayerService.recordRecentPlayers(settledState.players);
@@ -420,6 +423,9 @@ const ensurePromoGameState = async (
   const tableId = table._id.toString();
   const existingState = await loadGameState(tableId);
   if (existingState) {
+    if (existingState.players.length !== PROMO_AI_COUNT || existingState.players.some(player => !player.isAI)) {
+      throw new Error("Promo tables require four AI players.");
+    }
     let didUpdateExistingState = false;
     existingState.players = existingState.players.map((player, index) => {
       if (!player.isAI) {
@@ -447,26 +453,9 @@ const ensurePromoGameState = async (
   }
 
   const allPlayers = await buildPlayersWithUsernames(table, tableId);
-  const humanPlayerIds = allPlayers
-    .filter((player) => !player.isAI)
-    .map((player) => player.userId);
-
-  const adminUserIds = new Set<string>();
-  if (humanPlayerIds.length > 0) {
-    const humanUsers = await User.find({ _id: { $in: humanPlayerIds } }).select("role isAdmin");
-    humanUsers.forEach((user) => {
-      if (roleAtLeast(resolveUserRole(user.role, !!user.isAdmin), "admin")) {
-        adminUserIds.add(user._id.toString());
-      }
-    });
-  }
-
-  const promoPlayers = allPlayers.filter(
-    (player) => player.isAI || adminUserIds.has(player.userId)
-  );
-
+  const promoPlayers = allPlayers.filter(player => player.isAI);
   if (promoPlayers.length !== table.players.length) {
-    throw new Error("Promo tables are restricted to AI players and admins.");
+    throw new Error("Promo tables require AI players.");
   }
 
   if (table.players.length !== PROMO_AI_COUNT) {
@@ -1082,6 +1071,11 @@ const handleAITurn = async (io: Server, tableId: string) => {
     // Keep AI actions readable to humans and avoid stacking duplicate schedules.
     const expectedTurn = gameState.turn;
     const expectedDeadline = gameState.turnExpiresAt;
+    const pacingTable = await Table.findById(tableId).select("isPromo promoActionDelayMs");
+    const actionDelay = pacingTable?.isPromo
+      ? pacingTable.promoActionDelayMs ?? AI_ACTION_DELAY_MS
+      : AI_ACTION_DELAY_MS;
+    if (aiTurnTimers.has(tableId)) return;
     const timer = setTimeout(async () => {
       aiTurnTimers.delete(tableId);
 
@@ -1173,7 +1167,7 @@ const handleAITurn = async (io: Server, tableId: string) => {
       } catch (e) {
           console.error("Error in AI turn:", e);
       }
-    }, AI_ACTION_DELAY_MS);
+    }, actionDelay);
 
     aiTurnTimers.set(tableId, {
       timer,

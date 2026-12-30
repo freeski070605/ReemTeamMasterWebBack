@@ -38,9 +38,10 @@ async function member(socket: PlayerSocket, id: string) {
   if (!socket.rooms.has(id)) return false;
   const table = await Table.findById(id);
   if (!table) return false;
-  return socket.isSpectator
+  const allowed = socket.isSpectator
     ? socket.spectatorTableId === id && table.isPromo && actor.isAdmin
-    : socket.tableId === id && table.players.some(p => !p.isAI && String(p.userId) === actor.id);
+    : !table.isPromo && socket.tableId === id && table.players.some(p => !p.isAI && String(p.userId) === actor.id);
+  return allowed ? table : false;
 }
 
 const moves = new Set(['drawCard','discardCard','hit','spread','declare41','drop']);
@@ -115,9 +116,15 @@ export function guard(socket: PlayerSocket) {
 
 export async function sendView(socket: PlayerSocket, id: string, event: string, payload: any) {
   try {
-    if (!await member(socket, id)) return;
+    const table = await member(socket, id);
+    if (!table) return;
     const viewer = socket.isSpectator ? undefined : socket.data.actor;
-    const project = (state: IGameState) => snapshot(state, viewer);
+    const bottom = table.players.find(p => p.seat === 0 && p.isAI);
+    const project = (state: IGameState) => snapshot(state, viewer,
+      table.isPromo && socket.isSpectator && bottom && state.players.length === 4 && state.players.every(p => p.isAI && table.players.some(seat => seat.isAI && String(seat.userId) === p.userId))
+        ? { bottomUserId: String(bottom.userId), revealAll: !!table.promoRevealAll,
+            cleanRecording: !!table.promoCleanRecording }
+        : undefined);
     if (event === 'tableUpdate') {
       const { _id, name, stake, mode, isPrivate, isPromo, createdBy, hostNote, minPlayers,
         maxPlayers, currentPlayerCount, status, players } = payload.table;

@@ -42,6 +42,9 @@ const tableSchema = new Schema({
     default: false,
     index: true,
   },
+  promoRevealAll: { type: Boolean, default: false },
+  promoCleanRecording: { type: Boolean, default: false },
+  promoActionDelayMs: { type: Number, default: 1800, min: 500, max: 5000 },
   createdBy: {
     type: Schema.Types.ObjectId,
     ref: 'User',
@@ -96,6 +99,9 @@ export interface ITable {
   mode: GameMode;
   isPrivate: boolean;
   isPromo: boolean;
+  promoRevealAll: boolean;
+  promoCleanRecording: boolean;
+  promoActionDelayMs: number;
   createdBy?: Types.ObjectId;
   hostNote?: string;
   minPlayers: number;

@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import { WebhooksHelper } from 'square';
 import dotenv from 'dotenv';
 import Transaction from '../models/Transaction';
+import DepositCheckout from '../models/DepositCheckout';
 import mongoose from 'mongoose';
 import { FinancialService } from '../services/financialService';
 import { ApiError, squareClient } from '../utils/squareApi';
@@ -124,6 +125,11 @@ const parsePaymentNoteContext = (rawNote: string | null): SquareOrderContext => 
     };
   }
 
+  const versionedUsdMatch = note.match(/^usd_deposit_v2:([a-f\d]{24})$/i);
+  if (versionedUsdMatch) {
+    return { userId: versionedUsdMatch[1], purchaseType: 'usd_deposit_v2', bundleId: null };
+  }
+
   const compactUsdMatch = note.match(/^(?:wallet_deposit|usd_deposit):([a-f\d]{24})$/i);
   if (compactUsdMatch?.[1]) {
     return {
@@ -184,10 +190,13 @@ const resolveSubscriptionPayload = (payload: any) => {
 const getOrderContext = async (orderId: string): Promise<SquareOrderContext> => {
   try {
     const orderResponse = await squareClient.orders.get({ orderId });
-    const metadata = orderResponse.order?.metadata ?? {};
+    if (!orderResponse.order) throw new Error('Square order missing.');
+    const metadata = orderResponse.order.metadata ?? {};
 
     const metadataUserId = readMetadataString(metadata.userId);
-    const purchaseType = readMetadataString(metadata.purchaseType);
+    const referenceId = orderResponse.order.referenceId;
+    const purchaseType = referenceId?.startsWith('usd_v2:')
+      ? 'usd_deposit_v2' : readMetadataString(metadata.purchaseType);
     const bundleId = readMetadataString(metadata.bundleId);
 
     if (metadataUserId) {
@@ -198,9 +207,8 @@ const getOrderContext = async (orderId: string): Promise<SquareOrderContext> => 
       };
     }
 
-    const referenceId = orderResponse.order?.referenceId;
     if (typeof referenceId === 'string') {
-      const match = referenceId.match(/^(?:wallet_deposit|rtc_purchase):([a-f\d]{24})(?::|$)/i);
+      const match = referenceId.match(/^(?:wallet_deposit|rtc_purchase|usd_v2):([a-f\d]{24})(?::|$)/i);
       if (match?.[1]) {
         return {
           userId: match[1],
@@ -209,16 +217,16 @@ const getOrderContext = async (orderId: string): Promise<SquareOrderContext> => 
         };
       }
     }
+    return { userId: null, purchaseType, bundleId };
   } catch (error) {
     if (error instanceof ApiError) {
       console.warn(`Square Webhook: Failed to load order ${orderId} for metadata lookup.`, error.errors);
-      return EMPTY_ORDER_CONTEXT;
+    } else {
+      console.warn(`Square Webhook: Unexpected error loading order ${orderId} for metadata lookup.`, error);
     }
-    console.warn(`Square Webhook: Unexpected error loading order ${orderId} for metadata lookup.`, error);
-    return EMPTY_ORDER_CONTEXT;
+    throw error;
   }
 
-  return EMPTY_ORDER_CONTEXT;
 };
 
 const handleSquareWebhook = async (req: Request, res: Response) => {
@@ -326,7 +334,56 @@ const handleSquareWebhook = async (req: Request, res: Response) => {
     const amount = amountMinor / 100;
     console.log(`Square Webhook: Payment completed for order ${orderId || 'N/A'}. Amount: ${amount} ${currency || ''}`);
 
-    const orderContext = orderId ? await getOrderContext(orderId) : EMPTY_ORDER_CONTEXT;
+    // A persisted checkout is authoritative even if fee configuration has changed.
+    try {
+      const checkout = orderId ? await DepositCheckout.findOne({ orderId }) : null;
+      if (checkout) {
+        const { principalCents, feeCents, totalCents } = checkout;
+        const totalMoney = payment.total_money ?? payment.totalMoney;
+        const tipMoney = payment.tip_money ?? payment.tipMoney;
+        if (!Number.isSafeInteger(principalCents) || principalCents <= 0 ||
+          !Number.isSafeInteger(feeCents) || feeCents < 0 ||
+          totalCents !== principalCents + feeCents || totalCents !== amountMinor ||
+          (totalMoney && (Number(totalMoney.amount) !== totalCents || totalMoney.currency !== 'USD')) ||
+          (tipMoney && Number(tipMoney.amount) !== 0)) {
+          return res.status(400).json({ message: 'Deposit payment amount does not match checkout.' });
+        }
+        const details = { paymentId, orderId, principalCents, feeCents, totalCents };
+        await mongoose.connection.transaction(async (session) => {
+          const claimed = await DepositCheckout.updateOne(
+            { _id: checkout._id, paymentId: { $exists: false } },
+            { $set: { paymentId } }, { session }
+          );
+          if (!claimed.modifiedCount) {
+            const current = await DepositCheckout.findById(checkout._id).session(session);
+            if (current?.paymentId === paymentId) return;
+            throw new Error('Deposit checkout already reconciled to another payment.');
+          }
+          const existing = await Transaction.findOne({ type: 'Deposit', status: 'Completed', 'details.paymentId': paymentId }).session(session);
+          if (existing) throw new Error('Deposit payment already recorded for another checkout.');
+          await FinancialService.deposit(String(checkout.userId), principalCents / 100, {
+            referenceType: 'square_payment', referenceId: paymentId,
+            metadata: { ...details, currency, purchaseType: 'usd_deposit_v2' },
+          }, session);
+          await new Transaction({ userId: checkout.userId, type: 'Deposit', amount: principalCents / 100,
+            currency: 'USD', status: 'Completed', details }).save({ session });
+        });
+        return res.status(200).json({ message: 'Deposit payment reconciled.' });
+      }
+    } catch (error) {
+      console.error('Square deposit reconciliation failed:', error);
+      return res.status(500).json({ message: 'Deposit reconciliation failed.' });
+    }
+
+    let orderContext: SquareOrderContext;
+    try {
+      orderContext = orderId ? await getOrderContext(orderId) : EMPTY_ORDER_CONTEXT;
+    } catch {
+      return res.status(500).json({ message: 'Square order lookup failed; retry required.' });
+    }
+    if ([orderContext.purchaseType, noteContext.purchaseType, payment.metadata?.purchaseType].includes('usd_deposit_v2')) {
+      return res.status(500).json({ message: 'Original deposit checkout unavailable; retry required.' });
+    }
     const userIdFromPayment = readMetadataString(payment.metadata?.userId);
     const purchaseTypeFromPayment = readMetadataString(payment.metadata?.purchaseType);
     const bundleIdFromPayment = readMetadataString(payment.metadata?.bundleId);
@@ -424,18 +481,18 @@ const handleSquareWebhook = async (req: Request, res: Response) => {
 
     try {
       const userObjectId = new mongoose.Types.ObjectId(userIdFromMetadata);
-      await FinancialService.deposit(userIdFromMetadata, amount, {
-        referenceType: 'square_payment',
-        referenceId: paymentId,
-        metadata: {
-          orderId: orderId || undefined,
-          currency,
-          purchaseType,
-        },
+      await mongoose.connection.transaction(async (session) => {
+        await FinancialService.deposit(userIdFromMetadata, amount, {
+          referenceType: 'square_payment',
+          referenceId: paymentId,
+          metadata: { orderId: orderId || undefined, currency, purchaseType },
+        }, session);
+        await Transaction.updateOne(
+          { type: 'Deposit', status: 'Completed', 'details.paymentId': paymentId },
+          { $setOnInsert: { userId: userObjectId, type: 'Deposit', amount, currency: 'USD', status: 'Completed', details: { paymentId } } },
+          { upsert: true, session }
+        );
       });
-
-      // Keep legacy transaction history until ledger UI cutover is complete.
-      await Transaction.updateOne({ type: 'Deposit', status: 'Completed', 'details.paymentId': paymentId }, { $setOnInsert: { userId: userObjectId, type: 'Deposit', amount, currency: 'USD', status: 'Completed', details: { paymentId } } }, { upsert: true });
 
       console.log(`Wallet for user ${userIdFromMetadata} credited with ${amount} ${currency || ''}.`);
     } catch (dbError: unknown) { // Explicitly type dbError as unknown

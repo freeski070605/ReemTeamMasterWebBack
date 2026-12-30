@@ -12,6 +12,10 @@ export interface ITransaction {
     matchId?: Types.ObjectId;
     withdrawalRequestId?: Types.ObjectId;
     paymentId?: string;
+    orderId?: string;
+    principalCents?: number;
+    feeCents?: number;
+    totalCents?: number;
     bundleId?: string;
     contestId?: string;
     reason?: string;

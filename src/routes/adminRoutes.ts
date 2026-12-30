@@ -940,49 +940,55 @@ router.patch(
         return res.status(401).json({ message: 'Unauthorized.' });
       }
 
-      const requestId = getRouteParam(req.params.id);
-      const request = await WithdrawalRequest.findById(requestId);
-      if (!request) {
-        return res.status(404).json({ message: 'Withdrawal request not found.' });
-      }
-      if (request.status !== 'pending') {
-        return res.status(400).json({ message: 'Only pending withdrawals can be approved.' });
-      }
+      const result = await mongoose.connection.transaction(async (session) => {
+        const requestId = getRouteParam(req.params.id);
+        const request = await WithdrawalRequest.findById(requestId).session(session);
+        if (!request) {
+          return { code: 404 as const, message: 'Withdrawal request not found.' };
+        }
+        if (request.status !== 'pending') {
+          return { code: 400 as const, message: 'Only pending withdrawals can be approved.' };
+        }
 
-      const wallet = await ensureWalletForUser(request.userId as mongoose.Types.ObjectId);
-      wallet.pendingWithdrawals = Math.max(0, Math.round((wallet.pendingWithdrawals - request.amount) * 100) / 100);
-      wallet.lifetimeWithdrawals = Math.round((wallet.lifetimeWithdrawals + request.amount) * 100) / 100;
-      await wallet.save();
+        const wallet = await ensureWalletForUser(request.userId as mongoose.Types.ObjectId, session);
+        wallet.pendingWithdrawals = Math.max(0, Math.round((wallet.pendingWithdrawals - request.amount) * 100) / 100);
+        wallet.lifetimeWithdrawals = Math.round((wallet.lifetimeWithdrawals + request.amount) * 100) / 100;
+        await wallet.save({ session });
 
-      request.status = 'approved';
-      request.processedAt = new Date();
-      request.processedBy = toObjectId(actor.id);
-      request.transactionId = typeof req.body?.transactionId === 'string' && req.body.transactionId.trim()
-        ? req.body.transactionId.trim()
-        : request.transactionId || 'MANUAL_APPROVAL';
-      await request.save();
+        request.status = 'approved';
+        request.processedAt = new Date();
+        request.processedBy = toObjectId(actor.id);
+        request.transactionId = typeof req.body?.transactionId === 'string' && req.body.transactionId.trim()
+          ? req.body.transactionId.trim()
+          : request.transactionId || 'MANUAL_APPROVAL';
+        await request.save({ session });
 
-      await Transaction.findOneAndUpdate(
-        { 'details.withdrawalRequestId': request._id },
-        { status: 'Completed' }
-      );
+        await Transaction.findOneAndUpdate(
+          { 'details.withdrawalRequestId': request._id },
+          { status: 'Completed' }, { session }
+        );
 
-      await logLedgerEntry({
-        userId: request.userId,
-        currency: 'USD',
-        eventType: 'USD_WITHDRAWAL',
-        direction: 'debit',
-        amount: request.amount,
-        status: 'completed',
-        balanceAfter: wallet.usdBalance,
-        referenceType: 'withdrawal_request',
-        referenceId: request._id.toString(),
-        metadata: {
-          adminUserId: actor.id,
-          action: 'approve',
-          transactionId: request.transactionId,
-        },
+        await logLedgerEntry({
+          userId: request.userId,
+          currency: 'USD',
+          eventType: 'USD_WITHDRAWAL',
+          direction: 'debit',
+          amount: request.amount,
+          status: 'completed',
+          balanceAfter: wallet.usdBalance,
+          referenceType: 'withdrawal_request',
+          referenceId: request._id.toString(),
+          metadata: {
+            adminUserId: actor.id,
+            action: 'approve',
+            transactionId: request.transactionId,
+          },
+        }, session);
+
+        return { code: 200 as const, request };
       });
+      if (result.code !== 200) return res.status(result.code).json({ message: result.message });
+      const request = result.request;
 
       res.locals.auditAfterState = {
         status: request.status,
@@ -1029,46 +1035,52 @@ router.patch(
         return res.status(401).json({ message: 'Unauthorized.' });
       }
 
-      const requestId = getRouteParam(req.params.id);
-      const request = await WithdrawalRequest.findById(requestId);
-      if (!request) {
-        return res.status(404).json({ message: 'Withdrawal request not found.' });
-      }
-      if (request.status !== 'pending') {
-        return res.status(400).json({ message: 'Only pending withdrawals can be rejected.' });
-      }
+      const result = await mongoose.connection.transaction(async (session) => {
+        const requestId = getRouteParam(req.params.id);
+        const request = await WithdrawalRequest.findById(requestId).session(session);
+        if (!request) {
+          return { code: 404 as const, message: 'Withdrawal request not found.' };
+        }
+        if (request.status !== 'pending') {
+          return { code: 400 as const, message: 'Only pending withdrawals can be rejected.' };
+        }
 
-      const wallet = await ensureWalletForUser(request.userId as mongoose.Types.ObjectId);
-      wallet.pendingWithdrawals = Math.max(0, Math.round((wallet.pendingWithdrawals - request.amount) * 100) / 100);
-      wallet.usdBalance = Math.round((wallet.usdBalance + request.amount) * 100) / 100;
-      wallet.availableBalance = wallet.usdBalance;
-      await wallet.save();
+        const wallet = await ensureWalletForUser(request.userId as mongoose.Types.ObjectId, session);
+        wallet.pendingWithdrawals = Math.max(0, Math.round((wallet.pendingWithdrawals - request.amount) * 100) / 100);
+        wallet.usdBalance = Math.round((wallet.usdBalance + request.amount) * 100) / 100;
+        wallet.availableBalance = wallet.usdBalance;
+        await wallet.save({ session });
 
-      request.status = 'rejected';
-      request.processedAt = new Date();
-      request.processedBy = toObjectId(actor.id);
-      await request.save();
+        request.status = 'rejected';
+        request.processedAt = new Date();
+        request.processedBy = toObjectId(actor.id);
+        await request.save({ session });
 
-      await Transaction.findOneAndUpdate(
-        { 'details.withdrawalRequestId': request._id },
-        { status: 'Failed' }
-      );
+        await Transaction.findOneAndUpdate(
+          { 'details.withdrawalRequestId': request._id },
+          { status: 'Failed' }, { session }
+        );
 
-      await logLedgerEntry({
-        userId: request.userId,
-        currency: 'USD',
-        eventType: 'USD_WITHDRAWAL',
-        direction: 'credit',
-        amount: request.amount,
-        status: 'failed',
-        balanceAfter: wallet.usdBalance,
-        referenceType: 'withdrawal_request',
-        referenceId: request._id.toString(),
-        metadata: {
-          adminUserId: actor.id,
-          action: 'reject',
-        },
+        await logLedgerEntry({
+          userId: request.userId,
+          currency: 'USD',
+          eventType: 'USD_WITHDRAWAL',
+          direction: 'credit',
+          amount: request.amount,
+          status: 'failed',
+          balanceAfter: wallet.usdBalance,
+          referenceType: 'withdrawal_request',
+          referenceId: request._id.toString(),
+          metadata: {
+            adminUserId: actor.id,
+            action: 'reject',
+          },
+        }, session);
+
+        return { code: 200 as const, request };
       });
+      if (result.code !== 200) return res.status(result.code).json({ message: result.message });
+      const request = result.request;
 
       res.locals.auditAfterState = {
         status: request.status,

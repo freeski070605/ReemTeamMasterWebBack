@@ -5,6 +5,8 @@ import authMiddleware from '../middleware/auth';
 import { RTC_PURCHASE_BUNDLES, RtcPurchaseBundle } from '../config/economy';
 import { isSquareAuthFailure, isSquareCatalogObjectNotFoundError } from '../utils/squareErrors';
 import User from '../models/User';
+import DepositCheckout from '../models/DepositCheckout';
+import { quoteUsdDeposit } from '../config/usdDepositFee';
 
 const router = Router();
 const CHECKOUT_DISPLAY_NAME_MAX_LENGTH = 60;
@@ -161,19 +163,27 @@ const handleSquareError = (res: Response, error: unknown, fallbackMessage: strin
   return res.status(500).json({ message: 'Internal server error.' });
 };
 
+router.post('/deposit-quote', authMiddleware, (req: Request, res: Response) => {
+  const quote = quoteUsdDeposit(req.body?.amount);
+  return quote ? res.json(quote) : res.status(400).json({ message: 'Invalid deposit amount.' });
+});
+
 router.post('/create-checkout', authMiddleware, async (req: Request, res: Response) => {
-  const { amount } = req.body;
+  const { amount, principalCents, feeCents, totalCents } = req.body ?? {};
   const userIdString = getAuthenticatedUserId(req);
 
   if (!userIdString) {
     return res.status(401).json({ message: 'Unauthorized: User ID not found.' });
   }
 
-  if (!amount || typeof amount !== 'number' || amount <= 0) {
-    return res.status(400).json({ message: 'Invalid amount provided.' });
-  }
-
   try {
+    const quote = quoteUsdDeposit(amount);
+    if (!quote) return res.status(400).json({ message: 'Invalid amount provided.' });
+    if (quote.feeCents !== 0 || principalCents !== undefined || feeCents !== undefined || totalCents !== undefined) {
+      if (principalCents !== quote.principalCents || feeCents !== quote.feeCents || totalCents !== quote.totalCents) {
+        return res.status(409).json({ message: 'Deposit quote changed. Review the updated amounts before checkout.' });
+      }
+    }
     const locationId = await resolveSquareLocationId();
     const frontendBaseUrl = FRONTEND_URL.replace(/\/$/, '');
 
@@ -181,38 +191,40 @@ router.post('/create-checkout', authMiddleware, async (req: Request, res: Respon
       return res.status(500).json({ message: 'Square location is not configured or accessible for this access token.' });
     }
 
-    const amountMinor = Math.round(amount * 100);
     const checkoutDisplayName = await resolveCheckoutDisplayName(req, userIdString);
     const paymentLinkResponse = await squareClient.checkout.paymentLinks.create({
       idempotencyKey: randomUUID(),
       order: {
         locationId,
-        referenceId: buildSquareReferenceId(userIdString),
+        referenceId: `usd_v2:${userIdString}`,
         metadata: {
           userId: userIdString,
           username: checkoutDisplayName,
-          purchaseType: 'usd_deposit',
+          purchaseType: 'usd_deposit_v2',
         },
         lineItems: [
           {
             name: `Wallet Deposit for ${checkoutDisplayName}`,
             quantity: '1',
             basePriceMoney: {
-              amount: BigInt(amountMinor),
+              amount: BigInt(quote.totalCents),
               currency: 'USD',
             },
           },
         ],
       },
       checkoutOptions: {
+        allowTipping: false,
         redirectUrl: `${frontendBaseUrl}/account?paymentStatus=success&paymentType=usd`,
       },
-      paymentNote: `Wallet deposit for ${checkoutDisplayName}`,
+      paymentNote: `usd_deposit_v2:${userIdString}`,
     });
 
     const checkoutUrl = paymentLinkResponse.paymentLink?.url;
 
-    if (checkoutUrl) {
+    const orderId = paymentLinkResponse.paymentLink?.orderId;
+    if (checkoutUrl && orderId) {
+      await DepositCheckout.create({ orderId, userId: userIdString, ...quote });
       res.status(200).json({ checkoutUrl });
     } else {
       res.status(500).json({

@@ -9,6 +9,8 @@ import {
 } from '../middleware/admin';
 import { adminRateLimiter } from '../middleware/adminRateLimit';
 import { auditLogger } from '../middleware/auditLogger';
+import hqRoutes from '../hq/routes';
+import { adminEvents } from '../hq/rtcEvents';
 import User from '../models/User';
 import Wallet from '../models/Wallet';
 import Transaction from '../models/Transaction';
@@ -353,6 +355,8 @@ const seedPromoTableState = async (table: any) => {
 
 router.use(authMiddleware);
 router.use(adminRateLimiter);
+router.use('/hq', requireAdmin, hqRoutes);
+router.use('/rtc-events', requireAdmin, adminEvents);
 
 router.get('/users/search', requireAdmin, async (req: Request, res: Response) => {
   try {

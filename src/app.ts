@@ -10,6 +10,7 @@ import userRoutes from './routes/userRoutes'; // Import user routes
 import rtcRoutes from './routes/rtcRoutes';
 import contestRoutes from './routes/contestRoutes';
 import ticketRoutes from './routes/ticketRoutes';
+import { publicEvents } from './hq/rtcEvents';
 import adminRoutes from './routes/adminRoutes';
 import analyticsRoutes from './routes/analyticsRoutes';
 import inviteRoutes from './routes/inviteRoutes';
@@ -49,6 +50,7 @@ app.use('/api/users', userRoutes); // Use user routes
 app.use('/api/rtc', rtcRoutes);
 app.use('/api/contests', contestRoutes);
 app.use('/api/tickets', ticketRoutes);
+app.use('/api/rtc-events', publicEvents);
 app.use('/api/admin', adminRoutes);
 app.use('/api/analytics', analyticsRoutes);
 app.use('/api/invites', inviteRoutes);

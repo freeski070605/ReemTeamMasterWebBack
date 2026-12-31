@@ -26,7 +26,7 @@ const authMiddleware = async (req: Request, res: Response, next: NextFunction) =
     if (!decoded) {
       return res.status(401).json({ message: "Token is not valid" });
     }
-    if (/^\/api\/(tables|invites|contests|tournaments|admin)(\/|$)/.test(req.baseUrl)) {
+    if (/^\/api\/(tables|invites|contests|tournaments|rtc-events|admin)(\/|$)/.test(req.baseUrl)) {
       const actor = await playerSession(decoded);
       if (!actor) return res.status(401).json({ message: 'Token is not valid' });
       Object.assign(decoded, actor);

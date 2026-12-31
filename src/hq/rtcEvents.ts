@@ -30,6 +30,49 @@ export const publicEvents = Router();
 const editable = ['name','slug','inviteCode','eventType','status','cribName','isPublic','handLimit','startingStackRtc',
   'stakeRtc','maxPlayers','maxTables','startTime','registrationOpenAt','registrationCloseAt','prizeLabel','rewardText',
   'winnerBadgeLabel','crownDurationText','tagline'];
+const optionalDateFields = ['startTime','registrationOpenAt','registrationCloseAt'] as const;
+const normalizeEventDates = (data: Record<string, any>) => {
+  for (const field of optionalDateFields) {
+    const value = data[field];
+    if (value === undefined || value === null || value === '') {
+      data[field] = undefined;
+      continue;
+    }
+
+    if (typeof value !== 'string') {
+      throw Object.assign(new Error(`${field} must be a valid date.`), { status: 400 });
+    }
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) {
+      throw Object.assign(new Error(`${field} must be a valid date.`), { status: 400 });
+    }
+    data[field] = date;
+  }
+
+  if (data.registrationOpenAt && data.registrationCloseAt
+    && data.registrationCloseAt < data.registrationOpenAt) {
+    throw Object.assign(new Error('Registration close must be after registration opens.'), { status: 400 });
+  }
+  return data;
+};
+const respondEventError = (res: import('express').Response, error: any, operation: string) => {
+  if (error?.code === 11000) {
+    const field = Object.keys(error.keyPattern ?? error.keyValue ?? {})[0];
+    const label = field === 'inviteCode' ? 'Invite code' : field === 'slug' ? 'Invite slug' : 'Event identifier';
+    return res.status(409).json({ message: `${label} is already in use.` });
+  }
+  if (error?.status === 400) return res.status(400).json({ message: error.message });
+  if (error?.name === 'ValidationError') {
+    const message = Object.values(error.errors ?? {}).map((item: any) => item.message).join(' ');
+    return res.status(400).json({ message: message || 'Invalid event data.' });
+  }
+  if (error?.name === 'CastError') {
+    return res.status(400).json({ message: `${error.path} has an invalid value.` });
+  }
+
+  console.error(`RTC event ${operation} failed:`, error);
+  return res.status(500).json({ message: `Unable to ${operation} RTC event. Try again.` });
+};
 const publicLookup = (key: string) => ({ status: { $ne: 'draft' }, $or: [{ isPublic: true, slug: key }, { inviteCode: key }] });
 adminEvents.get('/', async (_req,res) => res.json(await RtcEvent.find().sort({ createdAt: -1 }).lean()));
 adminEvents.get('/:id', async (req,res) => {
@@ -38,25 +81,45 @@ adminEvents.get('/:id', async (req,res) => {
   res.json(event);
 });
 adminEvents.post('/', auditLogger({ action: 'rtc.create', targetType: 'rtc_event' }), async (req,res) => {
-  const data = Object.fromEntries(editable.map(key => [key,req.body[key]]));
-  const id = new Types.ObjectId().toString();
-  const event = await RtcEvent.create({ ...data, _id: id, id, isPrivate: !data.isPublic, createdBy: req.authUser!.id, adminId: req.authUser!.id });
-  res.locals.auditTargetId = id;
-  res.status(201).json(event);
+  try {
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      return res.status(400).json({ message: 'Event data must be an object.' });
+    }
+    const data = normalizeEventDates(Object.fromEntries(editable.map(key => [key,req.body?.[key]])));
+    const id = new Types.ObjectId().toString();
+    const event = await RtcEvent.create({ ...data, _id: id, id, isPrivate: !data.isPublic, createdBy: req.authUser!.id, adminId: req.authUser!.id });
+    res.locals.auditTargetId = id;
+    return res.status(201).json(event);
+  } catch (error) {
+    return respondEventError(res, error, 'create');
+  }
 });
 adminEvents.patch('/:id', auditLogger({ action: 'rtc.update', targetType: 'rtc_event' }), async (req,res) => {
-  const event = await RtcEvent.findOne({ id: req.params.id });
-  if (!event) return res.sendStatus(404);
-  if (event.updatedAt.toISOString() !== req.body.updatedAt) return res.status(409).json({message: 'Event changed. Refresh before editing.'});
-  for (const key of editable) if (key in req.body) event.set(key,req.body[key]);
-  event.isPrivate = !event.isPublic;
-  if (event.registeredPlayers.length && (event.isModified('startingStackRtc') || event.registeredPlayers.length > event.maxPlayers * event.maxTables)) {
-    return res.status(409).json({message: 'Registered players require the existing stack and enough seats.'});
+  try {
+    const event = await RtcEvent.findOne({ id: req.params.id });
+    if (!event) return res.sendStatus(404);
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      return res.status(400).json({ message: 'Event data must be an object.' });
+    }
+    if (event.updatedAt.toISOString() !== req.body.updatedAt) return res.status(409).json({message: 'Event changed. Refresh before editing.'});
+    const data = normalizeEventDates(Object.fromEntries(optionalDateFields
+      .filter(field => field in req.body)
+      .map(field => [field, req.body[field]])));
+    for (const key of editable) if (key in req.body) event.set(key,data[key] === undefined && optionalDateFields.includes(key as typeof optionalDateFields[number]) ? undefined : req.body[key]);
+    event.isPrivate = !event.isPublic;
+    if (event.registrationOpenAt && event.registrationCloseAt && event.registrationCloseAt < event.registrationOpenAt) {
+      return res.status(400).json({ message: 'Registration close must be after registration opens.' });
+    }
+    if (event.registeredPlayers.length && (event.isModified('startingStackRtc') || event.registeredPlayers.length > event.maxPlayers * event.maxTables)) {
+      return res.status(409).json({message: 'Registered players require the existing stack and enough seats.'});
+    }
+    await event.validate();
+    event.$where = { updatedAt: event.updatedAt };
+    await event.save();
+    return res.json(event);
+  } catch (error) {
+    return respondEventError(res, error, 'update');
   }
-  await event.validate();
-  event.$where = { updatedAt: event.updatedAt };
-  await event.save();
-  res.json(event);
 });
 publicEvents.get('/', async (_req,res) => {
   res.json(await RtcEvent.find({ isPublic: true, status: { $in: ['scheduled','registration_open'] },

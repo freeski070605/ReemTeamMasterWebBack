@@ -14,6 +14,8 @@ export interface ContestPlacementInput {
   winType?: string;
 }
 
+export const PUBLIC_CONTEST_STATUSES = ['open', 'locked', 'in-progress', 'completed', 'cancelled'] as const;
+
 interface CreateContestInput {
   entryFee: number;
   playerCount: number;
@@ -248,10 +250,9 @@ const computePayoutMap = (
 
 export class ContestService {
   static async listContests(params?: { status?: string; mode?: GameMode }) {
-    const query: Record<string, unknown> = {};
-    if (params?.status) {
-      query.status = params.status;
-    }
+    const query: Record<string, unknown> = {
+      status: params?.status ?? { $in: PUBLIC_CONTEST_STATUSES },
+    };
     if (params?.mode) {
       query.mode = params.mode;
     }

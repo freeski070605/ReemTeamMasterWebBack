@@ -4,7 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "node -r ts-node/register/transpile-only --test test/regressions.test.cjs",
     "build": "tsc -p tsconfig.json",
     "start": "node dist/server.js",
     "dev": "ts-node src/server.ts",
@@ -42,6 +42,7 @@
     "@typescript-eslint/eslint-plugin": "^8.54.0",
     "@typescript-eslint/parser": "^8.54.0",
     "eslint": "^9.39.2",
+    "mongodb-memory-server": "^11.2.0",
     "ts-node": "^10.9.2",
     "typescript": "^5.9.3"
   }

@@ -2,7 +2,7 @@ import { Router, Request, Response } from 'express';
 import authMiddleware from '../middleware/auth';
 import adminMiddleware from '../middleware/admin';
 import { ITokenPayload } from '../utils/jwt';
-import { ContestService } from '../services/contestService';
+import { ContestService, PUBLIC_CONTEST_STATUSES } from '../services/contestService';
 import Contest from '../models/Contest';
 
 const router = Router();
@@ -14,6 +14,9 @@ const getParam = (value: string | string[]): string => {
 router.get('/', async (req: Request, res: Response) => {
   try {
     const status = typeof req.query.status === 'string' ? req.query.status : undefined;
+    if (status && !PUBLIC_CONTEST_STATUSES.includes(status as typeof PUBLIC_CONTEST_STATUSES[number])) {
+      return res.status(400).json({ message: 'Requested contest status is not publicly available.' });
+    }
     const contests = await ContestService.listContests({ status });
     return res.status(200).json(contests);
   } catch (error: any) {
@@ -24,7 +27,7 @@ router.get('/', async (req: Request, res: Response) => {
 router.get('/:contestId', async (req: Request, res: Response) => {
   try {
     const contestId = getParam(req.params.contestId);
-    const contest = await Contest.findOne({ contestId });
+    const contest = await Contest.findOne({ contestId, status: { $in: PUBLIC_CONTEST_STATUSES } });
     if (!contest) {
       return res.status(404).json({ message: 'Contest not found.' });
     }
